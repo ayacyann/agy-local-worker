@@ -1,0 +1,12 @@
+{
+  "name": "agy-local-worker",
+  "displayName": "Local Model Worker",
+  "version": "1.0.0",
+  "description": "Delegates granular coding, refactoring, unit-testing, and large-log analysis tasks from Neon to configurable local OpenAI-compatible models with dynamic URL/port switching, multi-model selection, sandbox guardrails, and compact diff return.",
+  "logo": "logo.svg",
+  "suggestedPrompts": [
+    "拉取本机模型网关的可用模型列表，让我选择默认执行子模型",
+    "配置一个新的本地模型 URL 和端口，并测试模型连通性",
+    "请先设计方案，再把细碎的代码实现和单元测试派发给本地 Worker 执行并由你审查 Diff"
+  ]
+}

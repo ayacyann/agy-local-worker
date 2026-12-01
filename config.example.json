@@ -1,0 +1,47 @@
+{
+  "baseUrl": "http://127.0.0.1:3425/v1",
+  "apiKey": "",
+  "defaultModel": "workbuddy/deepseek-v4.1-flash",
+  "fallbackModels": [
+    "deepseek/deepseek-flash",
+    "deepseek/deepseek-v4-pro"
+  ],
+  "roleModels": {
+    "coding": "",
+    "batch": "",
+    "ask": ""
+  },
+  "activeEndpointId": "local-3425",
+  "endpoints": [
+    {
+      "id": "local-3425",
+      "name": "Local Gateway (3425)",
+      "baseUrl": "http://127.0.0.1:3425/v1",
+      "apiKey": "",
+      "defaultModel": "workbuddy/deepseek-v4.1-flash"
+    }
+  ],
+  "defaultReasoningEffort": "low",
+  "reasoningParamStyle": "auto",
+  "requestTimeoutMs": 120000,
+  "taskTimeoutMs": 300000,
+  "defaultMaxSteps": 20,
+  "maxStepsHardLimit": 40,
+  "maxToolOutputChars": 12000,
+  "maxReturnedDiffChars": 12000,
+  "maxAskFilesTotalBytes": 409600,
+  "maxBatchConcurrency": 3,
+  "maxConsecutiveVerifyFailures": 2,
+  "allowShellCommands": true,
+  "blockedCommandPatterns": [
+    "rm\\s+-rf\\s+[/~\\\\]",
+    "Remove-Item.*-Recurse.*-Force\\s+[A-Za-z]:\\\\",
+    "git\\s+push\\s+(--force|-f)",
+    "git\\s+reset\\s+--hard",
+    "git\\s+clean\\s+-fdx",
+    "\\b(format|shutdown|restart-computer|diskpart)\\b",
+    "curl\\s+.*\\|\\s*(sh|bash|iex)",
+    "Invoke-WebRequest.*\\|\\s*iex"
+  ],
+  "logLevel": "info"
+}

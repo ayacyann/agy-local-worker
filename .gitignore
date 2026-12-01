@@ -1,0 +1,18 @@
+# Runtime / local user config & logs
+config.json
+*.log
+*.jsonl
+logs/
+
+# OS & editor junk
+.DS_Store
+Thumbs.db
+desktop.ini
+*.swp
+*.tmp
+
+# Node / test scratch
+node_modules/
+coverage/
+.env
+.env.*

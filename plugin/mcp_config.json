@@ -1,0 +1,17 @@
+{
+  "mcpServers": {
+    "local-worker": {
+      "command": "node",
+      "args": [
+        "${PLUGIN_ROOT}/server/index.mjs"
+      ],
+      "tools": {
+        "delegate_coding_task": { "eager": true },
+        "delegate_batch_tasks": { "eager": true },
+        "local_model_ask": { "eager": true },
+        "list_local_models": { "eager": true },
+        "configure_local_worker": { "eager": true }
+      }
+    }
+  }
+}
