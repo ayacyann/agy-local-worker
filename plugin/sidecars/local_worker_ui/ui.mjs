@@ -483,10 +483,12 @@ export function createPanelHtml({ version = '1.0.0' } = {}) {
           <label for="reasoningEffortSelect">默认推理深度</label>
           <select id="reasoningEffortSelect">
             <option value="none">none（最快最省）</option>
-            <option value="low">low（推荐默认）</option>
+            <option value="low">low（推荐默认，更快）</option>
             <option value="medium">medium</option>
             <option value="high">high（复杂逻辑）</option>
-            <option value="max">max</option>
+            <option value="max">max（深度思考）</option>
+            <option value="xhigh">xhigh（更深推理）</option>
+            <option value="ultra">ultra（极限推理，最慢）</option>
           </select>
         </div>
         <div>
@@ -502,13 +504,29 @@ export function createPanelHtml({ version = '1.0.0' } = {}) {
 
       <div class="grid-2" style="margin-bottom:8px;">
         <div>
-          <label for="maxStepsInput">默认最大步数 (1-40)</label>
-          <input type="number" id="maxStepsInput" min="1" max="40" value="20" />
+          <label for="maxStepsInput">默认最大步数 (1-200)</label>
+          <input type="number" id="maxStepsInput" min="1" max="200" value="40" />
         </div>
         <div>
-          <label for="concurrencyInput">批处理最大并发 (1-5)</label>
-          <input type="number" id="concurrencyInput" min="1" max="5" value="3" />
+          <label for="maxStepsHardLimitInput">步数硬上限 (1-200)</label>
+          <input type="number" id="maxStepsHardLimitInput" min="1" max="200" value="100" />
         </div>
+      </div>
+
+      <div class="grid-2" style="margin-bottom:8px;">
+        <div>
+          <label for="requestTimeoutSecInput">单次请求超时 (秒, 5-900)</label>
+          <input type="number" id="requestTimeoutSecInput" min="5" max="900" value="180" />
+        </div>
+        <div>
+          <label for="taskTimeoutSecInput">单任务总超时 (秒, 10-3600)</label>
+          <input type="number" id="taskTimeoutSecInput" min="10" max="3600" value="600" />
+        </div>
+      </div>
+
+      <div class="field" style="margin-bottom:8px;">
+        <label for="concurrencyInput">批处理最大并发 (1-5，默认 2)</label>
+        <input type="number" id="concurrencyInput" min="1" max="5" value="2" />
       </div>
 
       <label class="checkbox-row">
@@ -619,8 +637,11 @@ export function createPanelHtml({ version = '1.0.0' } = {}) {
 
       $('reasoningEffortSelect').value = cfg.defaultReasoningEffort || 'low';
       $('reasoningStyleSelect').value = cfg.reasoningParamStyle || 'auto';
-      $('maxStepsInput').value = String(cfg.defaultMaxSteps || 20);
-      $('concurrencyInput').value = String(cfg.maxBatchConcurrency || 3);
+      $('maxStepsInput').value = String(cfg.defaultMaxSteps || 40);
+      $('maxStepsHardLimitInput').value = String(cfg.maxStepsHardLimit || 100);
+      $('requestTimeoutSecInput').value = String(Math.round((Number(cfg.requestTimeoutMs) || 180000) / 1000));
+      $('taskTimeoutSecInput').value = String(Math.round((Number(cfg.taskTimeoutMs) || 600000) / 1000));
+      $('concurrencyInput').value = String(cfg.maxBatchConcurrency || 2);
       $('allowShellCheckbox').checked = Boolean(cfg.allowShellCommands);
 
       renderEndpointChips();
@@ -962,8 +983,11 @@ export function createPanelHtml({ version = '1.0.0' } = {}) {
         },
         defaultReasoningEffort: $('reasoningEffortSelect').value,
         reasoningParamStyle: $('reasoningStyleSelect').value,
-        defaultMaxSteps: Number($('maxStepsInput').value) || 20,
-        maxBatchConcurrency: Number($('concurrencyInput').value) || 3,
+        defaultMaxSteps: Number($('maxStepsInput').value) || 40,
+        maxStepsHardLimit: Number($('maxStepsHardLimitInput').value) || 100,
+        requestTimeoutMs: (Number($('requestTimeoutSecInput').value) || 180) * 1000,
+        taskTimeoutMs: (Number($('taskTimeoutSecInput').value) || 600) * 1000,
+        maxBatchConcurrency: Number($('concurrencyInput').value) || 2,
         allowShellCommands: $('allowShellCheckbox').checked,
       };
       try {

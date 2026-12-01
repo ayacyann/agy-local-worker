@@ -85,14 +85,15 @@ export const MCP_TOOLS = [
         reasoning_effort: {
           type: 'string',
           enum: VALID_REASONING_EFFORTS,
-          description: 'Reasoning effort level. Use "none"/"low" for mechanical edits, "high" for non-trivial logic.',
+          description:
+            'Optional reasoning effort override. Omit by default so the server inherits defaultReasoningEffort from config.json (default "low"); only set explicitly when the user requests a specific effort level for this task.',
         },
         max_steps: {
           type: 'integer',
           minimum: 1,
-          maximum: 40,
-          default: 20,
-          description: 'Maximum tool-calling loop iterations (capped by maxStepsHardLimit).',
+          maximum: 200,
+          default: 40,
+          description: 'Maximum tool-calling loop iterations (default 40, capped by maxStepsHardLimit up to 200).',
         },
       },
     },
@@ -126,8 +127,13 @@ export const MCP_TOOLS = [
               model: { type: 'string', description: 'Optional model override for this sub-task.' },
               base_url: { type: 'string', description: 'Optional endpoint URL override for this sub-task.' },
               api_key: { type: 'string' },
-              reasoning_effort: { type: 'string', enum: VALID_REASONING_EFFORTS },
-              max_steps: { type: 'integer', minimum: 1, maximum: 40 },
+              reasoning_effort: {
+                type: 'string',
+                enum: VALID_REASONING_EFFORTS,
+                description:
+                  'Optional reasoning effort override for this sub-task. Omit by default to inherit config.defaultReasoningEffort.',
+              },
+              max_steps: { type: 'integer', minimum: 1, maximum: 200, default: 40 },
             },
           },
         },
@@ -192,6 +198,8 @@ export const MCP_TOOLS = [
         reasoning_effort: {
           type: 'string',
           enum: VALID_REASONING_EFFORTS,
+          description:
+            'Optional reasoning effort override. Omit by default to inherit config.defaultReasoningEffort.',
         },
         response_format_json: {
           type: 'boolean',
@@ -269,6 +277,8 @@ export const MCP_TOOLS = [
         default_reasoning_effort: {
           type: 'string',
           enum: VALID_REASONING_EFFORTS,
+          description:
+            'Default reasoning effort inherited by delegate_coding_task, delegate_batch_tasks, and local_model_ask whenever reasoning_effort is omitted (default "low").',
         },
         reasoning_param_style: {
           type: 'string',
@@ -292,11 +302,22 @@ export const MCP_TOOLS = [
           default: true,
           description: 'When updating base_url or default_model, query /v1/models to validate connectivity and check model availability.',
         },
-        default_max_steps: { type: 'integer', minimum: 1, maximum: 40 },
+        default_max_steps: {
+          type: 'integer',
+          minimum: 1,
+          maximum: 200,
+          description: 'Default max steps per delegated coding task (default 40; automatically raises max_steps_hard_limit if needed).',
+        },
+        max_steps_hard_limit: {
+          type: 'integer',
+          minimum: 1,
+          maximum: 200,
+          description: 'Hard upper limit for max_steps and default_max_steps (default 100, up to 200).',
+        },
         max_batch_concurrency: { type: 'integer', minimum: 1, maximum: 5 },
         allow_shell_commands: { type: 'boolean' },
-        request_timeout_ms: { type: 'integer', minimum: 5000, maximum: 600000 },
-        task_timeout_ms: { type: 'integer', minimum: 10000, maximum: 1800000 },
+        request_timeout_ms: { type: 'integer', minimum: 5000, maximum: 900000 },
+        task_timeout_ms: { type: 'integer', minimum: 10000, maximum: 3600000 },
       },
     },
   },
@@ -498,6 +519,7 @@ async function handleConfigureLocalWorker(args, config, configPath) {
     'default_reasoning_effort',
     'reasoning_param_style',
     'default_max_steps',
+    'max_steps_hard_limit',
     'max_batch_concurrency',
     'allow_shell_commands',
     'request_timeout_ms',
@@ -569,6 +591,7 @@ async function handleConfigureLocalWorker(args, config, configPath) {
     if (args.default_reasoning_effort !== undefined) patch.defaultReasoningEffort = args.default_reasoning_effort;
     if (args.reasoning_param_style !== undefined) patch.reasoningParamStyle = args.reasoning_param_style;
     if (args.default_max_steps !== undefined) patch.defaultMaxSteps = args.default_max_steps;
+    if (args.max_steps_hard_limit !== undefined) patch.maxStepsHardLimit = args.max_steps_hard_limit;
     if (args.max_batch_concurrency !== undefined) patch.maxBatchConcurrency = args.max_batch_concurrency;
     if (args.allow_shell_commands !== undefined) patch.allowShellCommands = args.allow_shell_commands;
     if (args.request_timeout_ms !== undefined) patch.requestTimeoutMs = args.request_timeout_ms;
@@ -619,7 +642,7 @@ async function handleConfigureLocalWorker(args, config, configPath) {
   return out;
 }
 
-export async function dispatchToolCall(name, args = {}, { configPath } = {}) {
+export async function dispatchToolCall(name, args = {}, { configPath, onProgress } = {}) {
   const config = loadConfig(configPath);
   const safeArgs = args && typeof args === 'object' ? args : {};
 
@@ -640,6 +663,7 @@ export async function dispatchToolCall(name, args = {}, { configPath } = {}) {
         role: 'coding',
         config,
         configPath,
+        onProgress,
       });
 
     case 'delegate_batch_tasks':
@@ -671,7 +695,7 @@ export async function dispatchToolCall(name, args = {}, { configPath } = {}) {
   }
 }
 
-export async function handleJsonRpcMessage(msg, { configPath } = {}) {
+export async function handleJsonRpcMessage(msg, { configPath, sendNotification } = {}) {
   if (!msg || typeof msg !== 'object' || msg.jsonrpc !== '2.0' || typeof msg.method !== 'string') {
     if (msg && Object.prototype.hasOwnProperty.call(msg, 'id')) {
       return {
@@ -741,8 +765,52 @@ export async function handleJsonRpcMessage(msg, { configPath } = {}) {
           },
         };
       }
+      // Progress notifications are emitted ONLY when the client explicitly supplies a progressToken,
+      // so MCP Stdio stdout is never polluted for clients that do not opt in.
+      const progressToken = params._meta?.progressToken;
+      const progressEnabled =
+        progressToken !== undefined && progressToken !== null && typeof sendNotification === 'function';
+      let lastProgress = { progress: 0, total: 0, message: `Running ${toolName}...` };
+      const emitProgress = (payload) => {
+        try {
+          sendNotification({
+            jsonrpc: '2.0',
+            method: 'notifications/progress',
+            params: {
+              progressToken,
+              progress: payload.progress,
+              total: payload.total,
+              message: payload.message,
+            },
+          });
+        } catch {
+          // Progress reporting must never break the JSON-RPC response path
+        }
+      };
+      const onProgress = progressEnabled
+        ? (update = {}) => {
+            lastProgress = {
+              progress: Number.isFinite(Number(update.progress)) ? Number(update.progress) : lastProgress.progress,
+              total: Number.isFinite(Number(update.total)) ? Number(update.total) : lastProgress.total,
+              message: typeof update.message === 'string' && update.message ? update.message : lastProgress.message,
+            };
+            emitProgress(lastProgress);
+          }
+        : undefined;
+
+      let heartbeatTimer = null;
       try {
-        const resultObj = await dispatchToolCall(toolName, params.arguments || {}, { configPath });
+        if (onProgress) {
+          heartbeatTimer = setInterval(() => {
+            emitProgress({
+              progress: lastProgress.progress,
+              total: lastProgress.total,
+              message: `Still working: ${lastProgress.message}`,
+            });
+          }, 25000);
+          heartbeatTimer.unref?.();
+        }
+        const resultObj = await dispatchToolCall(toolName, params.arguments || {}, { configPath, onProgress });
         return {
           jsonrpc: '2.0',
           id,
@@ -773,6 +841,11 @@ export async function handleJsonRpcMessage(msg, { configPath } = {}) {
             isError: true,
           },
         };
+      } finally {
+        if (heartbeatTimer) {
+          clearInterval(heartbeatTimer);
+          heartbeatTimer = null;
+        }
       }
     }
 
@@ -827,7 +900,7 @@ export function startStdioServer({ input = process.stdin, output = process.stdou
       return;
     }
 
-    const response = await handleJsonRpcMessage(parsed, { configPath });
+    const response = await handleJsonRpcMessage(parsed, { configPath, sendNotification: writeMessage });
     if (response) writeMessage(response);
   };
 

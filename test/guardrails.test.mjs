@@ -114,13 +114,14 @@ describe('guardrails', () => {
   });
 
   it('clamps steps, concurrency, and truncates long command outputs cleanly', () => {
-    assert.equal(clampMaxSteps(999, DEFAULT_CONFIG), 40);
+    assert.equal(clampMaxSteps(999, DEFAULT_CONFIG), 100);
     assert.equal(clampMaxSteps(0, DEFAULT_CONFIG), 1);
-    assert.equal(clampMaxSteps(undefined, DEFAULT_CONFIG), 20);
+    assert.equal(clampMaxSteps(undefined, DEFAULT_CONFIG), 40);
+    assert.equal(clampMaxSteps(180, { defaultMaxSteps: 40, maxStepsHardLimit: 180 }), 180);
 
     assert.equal(clampBatchConcurrency(99, DEFAULT_CONFIG), 5);
     assert.equal(clampBatchConcurrency(0, DEFAULT_CONFIG), 1);
-    assert.equal(clampBatchConcurrency(undefined, DEFAULT_CONFIG), 3);
+    assert.equal(clampBatchConcurrency(undefined, DEFAULT_CONFIG), 2);
 
     const huge = 'HEAD_MARK_' + 'x'.repeat(20000) + '_TAIL_MARK';
     const truncated = truncateToolOutput(huge, 12000);

@@ -127,8 +127,8 @@ export function assertCommandAllowed(command, config, { allowCommands = true } =
 }
 
 export function clampMaxSteps(requestedSteps, config) {
-  const hardLimit = Math.max(1, Number(config?.maxStepsHardLimit) || 40);
-  const defaultSteps = Math.max(1, Math.min(hardLimit, Number(config?.defaultMaxSteps) || 20));
+  const hardLimit = Math.max(1, Number(config?.maxStepsHardLimit) || 100);
+  const defaultSteps = Math.max(1, Math.min(hardLimit, Number(config?.defaultMaxSteps) || 40));
   if (requestedSteps === undefined || requestedSteps === null) return defaultSteps;
   const n = Number(requestedSteps);
   if (!Number.isFinite(n)) return defaultSteps;
@@ -136,7 +136,7 @@ export function clampMaxSteps(requestedSteps, config) {
 }
 
 export function clampBatchConcurrency(requestedConcurrency, config) {
-  const cfgDefault = Math.max(1, Math.min(5, Number(config?.maxBatchConcurrency) || 3));
+  const cfgDefault = Math.max(1, Math.min(5, Number(config?.maxBatchConcurrency) || 2));
   if (requestedConcurrency === undefined || requestedConcurrency === null) return cfgDefault;
   const n = Number(requestedConcurrency);
   if (!Number.isFinite(n)) return cfgDefault;

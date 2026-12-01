@@ -30,27 +30,36 @@ Users can switch gateway URL/port or pick which model acts as their subagent/wor
 
 ## 2. Task Dispatch Checklist (Zero-Ambiguity Work Order)
 
+**Division of labor**: Gemini (primary model) owns complex logic, task assignment, framework/project scaffolding, collaboration/architecture/design documents, and final review. The local worker executes assigned tasks **strictly according to the brief and referenced documentation content**, including implementation and unit testing (`verify_cmd`).
+
 Before calling `delegate_coding_task` or `delegate_batch_tasks`, verify your work order contains:
 
-1. **Concrete goal & interface contract**: exact function/class names, inputs, outputs, return shapes, and edge cases.
+1. **Concrete goal & doc/spec contract**: exact file behavior, interface signatures, or referenced documentation sections the worker should implement.
 2. **`workspace_dir`**: absolute path of the target project root.
 3. **`target_files`**: relative paths the worker should read/modify first (prevents blind repo scans).
 4. **`constraints`**: hard guardrails (e.g. `"Do not alter public exports"`, `"Keep zero external dependencies"`, `"Preserve existing error codes"`).
-5. **`verify_cmd`**: exact shell command to verify changes (e.g. `node --test test/foo.test.mjs`, `npm test`, `pytest tests/test_x.py`).
+5. **`verify_cmd`**: exact shell command to verify changes when testing is part of the delegated task (e.g. `node --test test/foo.test.mjs`, `npm test`, `pytest tests/test_x.py`).
 
 ### Token Hygiene Rule
 - **Never** read huge log files or 2,000-line source files into primary model context just to summarize or paste them into `task`.
-- For large log / document / bulk-text analysis, call `local_model_ask` with `file_paths` and let the MCP server read files directly from disk into the local model's context.
+- For long files & logs (`> ~150 lines`), config/doc surveys, and multi-file summaries, call `local_model_ask` with `file_paths` and let the MCP server read files directly from disk into the local model's context.
+- Use `local_model_ask` for codebase exploration, log triage, and multi-file summaries — bulk text stays in the worker's context, not yours.
 
 ## 3. Model & `reasoning_effort` Selection Guide
 
-| Task Type | Recommended Model Role / Selection | `reasoning_effort` |
+**Default policy: omit `reasoning_effort`.** Do not pass `reasoning_effort` on `delegate_coding_task`, `delegate_batch_tasks`, or `local_model_ask` by default, so every delegated task inherits `defaultReasoningEffort` from `~/.gemini/config/agy-local-worker/config.json` (default `"low"` — fast default). The user can raise it to `medium` / `high` / `max` (or `xhigh` / `ultra`) anytime via `configure_local_worker` (`default_reasoning_effort`) or `agy-team --worker-effort`; both hot-reload instantly. Only pass an explicit `reasoning_effort` when the user asks to override it for a specific task.
+
+**Default step, concurrency & timeout allowances**: `defaultMaxSteps: 40`, `maxStepsHardLimit: 100` (tunable up to `200`), **`maxBatchConcurrency: 2`** (prevent excessive concurrency), `requestTimeoutMs: 180000`, `taskTimeoutMs: 600000`. Keep `delegate_batch_tasks` concurrency at **`2`** so gateway load stays smooth and wall-clock stays comfortably inside the ~3m host MCP client timeout.
+
+| Task Type | Owner / Recommended Route | `reasoning_effort` |
 | :--- | :--- | :--- |
-| Comments, JSDoc, i18n JSON translation, mechanical rename | Fast Flash model (e.g. `workbuddy/deepseek-v4.1-flash`) | `"none"` or `"low"` |
-| Independent module implementation, CRUD, unit tests | Default coding worker (`workbuddy/deepseek-v4.1-flash`) | `"low"` or `"high"` |
-| Batch independent edits across non-overlapping files | `delegate_batch_tasks` (`max_concurrency: 2..3`) | `"low"` |
-| Complex algorithmic sub-module or tricky bug reproduction | Stronger model pulled from gateway (use `list_local_models`) | `"high"` |
-| Rate-limited or unavailable primary model | Automatic fallback via `fallbackModels`, or run `list_local_models` and override `model` | Match task complexity |
+| Complex logic, task assignment, framework scaffolding, collaboration/design docs | **Primary model (Gemini)** directly | N/A |
+| Implementing module code, unit tests & verification from spec/docs | `delegate_coding_task` (with `verify_cmd`) | Omit (inherit config default, e.g. `"low"`) |
+| UI/HTML/CSS/scripts/CLI plumbing, CRUD, boilerplate, routine bug fixes, refactors | `delegate_coding_task` (with `verify_cmd`) | Omit (inherit config default, e.g. `"low"`) |
+| Cohesive multi-file edits (scaffolding & contracts already set by Gemini) | `delegate_coding_task`, `target_files` listing touched files | Omit (inherit config default, e.g. `"low"`) |
+| Batch independent edits across non-overlapping files | `delegate_batch_tasks` (`max_concurrency: 2`) | Omit (inherit config default, e.g. `"low"`) |
+| Long file/log reading (`> ~150 lines`) & multi-file summarization | `local_model_ask` with `file_paths` | Omit (inherit config default, e.g. `"low"`) |
+| Rate-limited or unavailable primary model | Automatic fallback via `fallbackModels`, or run `list_local_models` and override `model` | Omit (inherit config default, e.g. `"low"`) |
 
 ## 4. Mandatory Architect Review & Escalation Protocol
 
@@ -59,9 +68,9 @@ After every `delegate_coding_task` or `delegate_batch_tasks` return:
 1. **Inspect `status` and `verification`**:
    - Confirm `verification.ran === true` and `verification.exit_code === 0` whenever `verify_cmd` was supplied.
 2. **Audit `files_changed` and `diff`**:
-   - Check that only intended files were touched.
+   - Check that only intended files were touched and edits strictly match the assigned task & documentation content.
    - Verify contracts, edge cases, error handling, and security boundaries.
    - If `full_diff_path` is present (diff exceeded 12KB), inspect the saved diff file only for critical hunks before approving.
 3. **When to re-delegate vs take over**:
-   - **Re-delegate (1 targeted follow-up)**: minor edge case missed, formatting/lint failure, or a missing test case with clear fix instructions.
-   - **Escalate back to primary model (Neon)**: `status === "verify_failed"` (circuit breaker tripped after consecutive verify failures), `status === "blocked"` (duplicate tool-call loop), or cross-module architectural root cause discovered.
+   - **Re-delegate (1 targeted follow-up)**: `status === "partial"` with clear remaining work, minor edge case missed, formatting/lint failure, or a missing test case with clear fix instructions. Prefer this single targeted follow-up over immediately rewriting large chunks on the primary model.
+   - **Escalate back to primary model (Gemini)**: `status === "verify_failed"` (circuit breaker tripped after consecutive verify failures), `status === "blocked"` (duplicate tool-call loop), `status === "timeout"`, or complex architectural/logic root causes.

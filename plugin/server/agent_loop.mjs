@@ -77,6 +77,7 @@ export async function runCodingTask({
   role = 'coding',
   config,
   configPath,
+  onProgress,
 }) {
   if (typeof task !== 'string' || !task.trim()) {
     throw new Error('task is required and must be a non-empty string.');
@@ -93,7 +94,7 @@ export async function runCodingTask({
   const effectiveReasoning = reasoningEffort || config.defaultReasoningEffort;
   const effectiveMaxSteps = clampMaxSteps(maxSteps, config);
   const effectiveAllowCommands = Boolean(allowCommands) && Boolean(config.allowShellCommands);
-  const deadlineMs = startedAt + Math.max(10000, Number(config.taskTimeoutMs) || 300000);
+  const deadlineMs = startedAt + Math.max(10000, Number(config.taskTimeoutMs) || 600000);
 
   const diffCollector = createDiffCollector(workspaceRoot, {
     maxReturnedDiffChars: config.maxReturnedDiffChars,
@@ -166,6 +167,18 @@ export async function runCodingTask({
         status = 'timeout';
         blockers.push(`Task exceeded taskTimeoutMs (${config.taskTimeoutMs}ms).`);
         break;
+      }
+
+      if (typeof onProgress === 'function') {
+        try {
+          onProgress({
+            progress: step,
+            total: effectiveMaxSteps,
+            message: `Step ${step}/${effectiveMaxSteps}`,
+          });
+        } catch {
+          // Progress reporting must never break the coding loop
+        }
       }
 
       const callTimeoutMs = Math.min(config.requestTimeoutMs, remainingMs);

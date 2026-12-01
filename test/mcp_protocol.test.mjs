@@ -154,4 +154,36 @@ describe('MCP Stdio JSON-RPC 2.0 protocol', () => {
     assert.equal(fetchedPayload.config.baseUrl, 'http://127.0.0.1:11434/v1');
     assert.equal(fetchedPayload.config.defaultModel, 'qwen3:8b');
   });
+
+  it('keeps stdout strictly notification-free when _meta.progressToken is absent and accepts progressToken cleanly', async () => {
+    const { code, stdout } = await runMcpSession(
+      [
+        {
+          jsonrpc: '2.0',
+          id: 21,
+          method: 'tools/call',
+          params: { name: 'configure_local_worker', arguments: { action: 'get' } },
+        },
+        {
+          jsonrpc: '2.0',
+          id: 22,
+          method: 'tools/call',
+          params: {
+            name: 'configure_local_worker',
+            arguments: { action: 'get' },
+            _meta: { progressToken: 'tok-22' },
+          },
+        },
+      ],
+      { AGY_LOCAL_WORKER_CONFIG: cfgPath }
+    );
+
+    assert.equal(code, 0);
+    const lines = stdout.split(/\r?\n/).filter(Boolean).map((l) => JSON.parse(l));
+    assert.equal(lines.length, 2);
+    assert.equal(lines[0].id, 21);
+    assert.equal(lines[0].result.isError, false);
+    assert.equal(lines[1].id, 22);
+    assert.equal(lines[1].result.isError, false);
+  });
 });

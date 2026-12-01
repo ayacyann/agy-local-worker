@@ -28,14 +28,14 @@ export const DEFAULT_CONFIG = Object.freeze({
   ],
   defaultReasoningEffort: 'low',
   reasoningParamStyle: 'auto',
-  requestTimeoutMs: 120000,
-  taskTimeoutMs: 300000,
-  defaultMaxSteps: 20,
-  maxStepsHardLimit: 40,
+  requestTimeoutMs: 180000,
+  taskTimeoutMs: 600000,
+  defaultMaxSteps: 40,
+  maxStepsHardLimit: 100,
   maxToolOutputChars: 12000,
   maxReturnedDiffChars: 12000,
   maxAskFilesTotalBytes: 409600,
-  maxBatchConcurrency: 3,
+  maxBatchConcurrency: 2,
   maxConsecutiveVerifyFailures: 2,
   allowShellCommands: true,
   blockedCommandPatterns: [
@@ -222,7 +222,7 @@ export function mergeWithDefaults(raw = {}) {
     ? src.reasoningParamStyle
     : DEFAULT_CONFIG.reasoningParamStyle;
 
-  const maxStepsHardLimit = clampPositiveInt(src.maxStepsHardLimit, DEFAULT_CONFIG.maxStepsHardLimit, 1, 100);
+  const maxStepsHardLimit = clampPositiveInt(src.maxStepsHardLimit, DEFAULT_CONFIG.maxStepsHardLimit, 1, 200);
   const defaultMaxSteps = clampPositiveInt(src.defaultMaxSteps, DEFAULT_CONFIG.defaultMaxSteps, 1, maxStepsHardLimit);
 
   return {
@@ -235,8 +235,8 @@ export function mergeWithDefaults(raw = {}) {
     endpoints,
     defaultReasoningEffort,
     reasoningParamStyle,
-    requestTimeoutMs: clampPositiveInt(src.requestTimeoutMs, DEFAULT_CONFIG.requestTimeoutMs, 5000, 600000),
-    taskTimeoutMs: clampPositiveInt(src.taskTimeoutMs, DEFAULT_CONFIG.taskTimeoutMs, 10000, 1800000),
+    requestTimeoutMs: clampPositiveInt(src.requestTimeoutMs, DEFAULT_CONFIG.requestTimeoutMs, 5000, 900000),
+    taskTimeoutMs: clampPositiveInt(src.taskTimeoutMs, DEFAULT_CONFIG.taskTimeoutMs, 10000, 3600000),
     defaultMaxSteps,
     maxStepsHardLimit,
     maxToolOutputChars: clampPositiveInt(src.maxToolOutputChars, DEFAULT_CONFIG.maxToolOutputChars, 1000, 200000),
@@ -434,6 +434,16 @@ export function updateConfig(patch = {}, customPath) {
   for (const field of scalarFields) {
     if (patch[field] !== undefined) {
       next[field] = patch[field];
+    }
+  }
+
+  // Raising defaultMaxSteps above an older maxStepsHardLimit must never be silently clamped back.
+  if (patch.defaultMaxSteps !== undefined && patch.maxStepsHardLimit === undefined) {
+    if (
+      Number.isFinite(Number(next.defaultMaxSteps)) &&
+      Number(next.defaultMaxSteps) > Number(next.maxStepsHardLimit)
+    ) {
+      next.maxStepsHardLimit = Math.min(200, Math.round(Number(next.defaultMaxSteps)));
     }
   }
 

@@ -5,6 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { after, before, describe, it } from 'node:test';
 import {
+  DEFAULT_CONFIG,
   clearConfigCache,
   loadConfig,
   normalizeBaseUrl,
@@ -364,5 +365,124 @@ describe('configurable URL/model selection, reasoning adaptation, batch conflict
       await gwVerify.close();
       await gwDup.close();
     }
+  });
+
+  it('defaults reasoning effort to "low" and inherits configured defaultReasoningEffort when omitted', async () => {
+    // (a) default config values + fresh loadConfig on a non-existent path
+    assert.equal(DEFAULT_CONFIG.defaultReasoningEffort, 'low');
+    assert.equal(DEFAULT_CONFIG.defaultMaxSteps, 40);
+    assert.equal(DEFAULT_CONFIG.maxStepsHardLimit, 100);
+    assert.equal(DEFAULT_CONFIG.requestTimeoutMs, 180000);
+    assert.equal(DEFAULT_CONFIG.taskTimeoutMs, 600000);
+    const reasoningCfgPath = path.join(tmpDir, 'reasoning-default-config.json');
+    assert.equal(fs.existsSync(reasoningCfgPath), false);
+    clearConfigCache(reasoningCfgPath);
+    const freshCfg = loadConfig(reasoningCfgPath);
+    assert.equal(freshCfg.defaultReasoningEffort, 'low');
+    assert.equal(freshCfg.defaultMaxSteps, 40);
+    assert.equal(freshCfg.maxStepsHardLimit, 100);
+
+    const seenBodies = [];
+    const gw = await createMockGateway((req, res, body) => {
+      seenBodies.push(body);
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(
+        JSON.stringify({
+          model: body.model,
+          choices: [{ finish_reason: 'stop', message: { role: 'assistant', content: 'OK' } }],
+          usage: { prompt_tokens: 5, completion_tokens: 2, total_tokens: 7 },
+        })
+      );
+    });
+
+    try {
+      updateConfig({ baseUrl: gw.baseUrl, defaultModel: 'mock/reasoning' }, reasoningCfgPath);
+
+      // (b) omitted reasoning_effort inherits config default ("low")
+      const askRes = await dispatchToolCall('local_model_ask', { prompt: 'ping' }, { configPath: reasoningCfgPath });
+      assert.equal(askRes.answer, 'OK');
+      assert.equal(seenBodies.at(-1).reasoning_effort, 'low');
+
+      const delegateRes = await dispatchToolCall(
+        'delegate_coding_task',
+        { task: 'do nothing', workspace_dir: workspaceDir, target_files: ['a.txt'] },
+        { configPath: reasoningCfgPath }
+      );
+      assert.equal(delegateRes.status, 'completed');
+      assert.equal(seenBodies.at(-1).reasoning_effort, 'low');
+
+      // Backward compatibility: an explicit reasoning_effort is still honored
+      await dispatchToolCall(
+        'local_model_ask',
+        { prompt: 'ping with override', reasoning_effort: 'high' },
+        { configPath: reasoningCfgPath }
+      );
+      assert.equal(seenBodies.at(-1).reasoning_effort, 'high');
+
+      // (c) configure_local_worker hot-reloads the inherited default
+      const configured = await dispatchToolCall(
+        'configure_local_worker',
+        { default_reasoning_effort: 'high', verify_connectivity: false },
+        { configPath: reasoningCfgPath }
+      );
+      assert.equal(configured.config.defaultReasoningEffort, 'high');
+
+      const askHigh = await dispatchToolCall('local_model_ask', { prompt: 'ping again' }, { configPath: reasoningCfgPath });
+      assert.equal(askHigh.answer, 'OK');
+      assert.equal(seenBodies.at(-1).reasoning_effort, 'high');
+
+      const delegateHigh = await dispatchToolCall(
+        'delegate_coding_task',
+        { task: 'do nothing again', workspace_dir: workspaceDir, target_files: ['a.txt'] },
+        { configPath: reasoningCfgPath }
+      );
+      assert.equal(delegateHigh.status, 'completed');
+      assert.equal(seenBodies.at(-1).reasoning_effort, 'high');
+    } finally {
+      await gw.close();
+    }
+  });
+
+  it('auto-bumps maxStepsHardLimit when default_max_steps exceeds older cap and supports tuning timeouts up to extended bounds', async () => {
+    const tuningCfgPath = path.join(tmpDir, 'tuning-steps-config.json');
+    updateConfig(
+      {
+        defaultMaxSteps: 20,
+        maxStepsHardLimit: 40,
+      },
+      tuningCfgPath
+    );
+
+    const raised = await dispatchToolCall(
+      'configure_local_worker',
+      { default_max_steps: 60, verify_connectivity: false },
+      { configPath: tuningCfgPath }
+    );
+    assert.equal(raised.config.defaultMaxSteps, 60);
+    assert.equal(raised.config.maxStepsHardLimit, 60);
+
+    const extended = await dispatchToolCall(
+      'configure_local_worker',
+      {
+        max_steps_hard_limit: 150,
+        default_max_steps: 80,
+        request_timeout_ms: 240000,
+        task_timeout_ms: 900000,
+        verify_connectivity: false,
+      },
+      { configPath: tuningCfgPath }
+    );
+    assert.equal(extended.config.maxStepsHardLimit, 150);
+    assert.equal(extended.config.defaultMaxSteps, 80);
+    assert.equal(extended.config.requestTimeoutMs, 240000);
+    assert.equal(extended.config.taskTimeoutMs, 900000);
+
+    const clamped = await dispatchToolCall(
+      'configure_local_worker',
+      { max_steps_hard_limit: 999, default_max_steps: 999, verify_connectivity: false },
+      { configPath: tuningCfgPath }
+    );
+    assert.equal(clamped.config.maxStepsHardLimit, 200);
+    assert.equal(clamped.config.defaultMaxSteps, 200);
   });
 });

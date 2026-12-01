@@ -18,7 +18,7 @@ import {
 } from '../../server/llm_client.mjs';
 import { createPanelHtml } from './ui.mjs';
 
-export const UI_VERSION = '1.0.0';
+export const UI_VERSION = '1.1.0';
 
 export function createPanelController({ configPath } = {}) {
   return {
