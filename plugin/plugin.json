@@ -1,7 +1,7 @@
 {
   "name": "agy-local-worker",
   "displayName": "Local Model Worker",
-  "version": "1.0.0",
+  "version": "1.2.0",
   "description": "Delegates granular coding, refactoring, unit-testing, and large-log analysis tasks from Neon to configurable local OpenAI-compatible models with dynamic URL/port switching, multi-model selection, sandbox guardrails, and compact diff return.",
   "logo": "logo.svg",
   "suggestedPrompts": [

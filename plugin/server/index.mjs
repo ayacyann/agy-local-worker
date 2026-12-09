@@ -5,15 +5,19 @@ import { realpathSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import {
   appendTaskHistory,
+  CONFIG_LIMITS,
+  DEFAULT_CONFIG,
   getConfigPath,
   loadConfig,
   logWorker,
   normalizeBaseUrl,
   removeEndpoint,
+  resolveEffectiveTimeouts,
   resolveModelForRole,
   sanitizeConfigForDisplay,
   updateConfig,
   upsertEndpoint,
+  VALID_LOG_LEVELS,
   VALID_REASONING_EFFORTS,
   VALID_REASONING_STYLES,
 } from './config.mjs';
@@ -29,7 +33,7 @@ import {
 
 export const SERVER_INFO = {
   name: 'agy-local-worker',
-  version: '1.0.0',
+  version: '1.2.0',
 };
 
 const SUPPORTED_PROTOCOL_VERSIONS = ['2025-03-26', '2024-11-05'];
@@ -95,6 +99,24 @@ export const MCP_TOOLS = [
           default: 40,
           description: 'Maximum tool-calling loop iterations (default 40, capped by maxStepsHardLimit up to 200).',
         },
+        request_timeout_ms: {
+          type: 'integer',
+          minimum: CONFIG_LIMITS.requestTimeoutMs.min,
+          maximum: CONFIG_LIMITS.requestTimeoutMs.max,
+          description: 'Optional single-LLM-request timeout override in ms for this task.',
+        },
+        task_timeout_ms: {
+          type: 'integer',
+          minimum: CONFIG_LIMITS.taskTimeoutMs.min,
+          maximum: CONFIG_LIMITS.taskTimeoutMs.max,
+          description: 'Optional total task timeout override in ms for this task.',
+        },
+        max_output_tokens: {
+          type: 'integer',
+          minimum: CONFIG_LIMITS.maxOutputTokens.min,
+          maximum: CONFIG_LIMITS.maxOutputTokens.max,
+          description: 'Optional max_tokens override for model replies (0 omits max_tokens to use gateway default).',
+        },
       },
     },
   },
@@ -134,6 +156,21 @@ export const MCP_TOOLS = [
                   'Optional reasoning effort override for this sub-task. Omit by default to inherit config.defaultReasoningEffort.',
               },
               max_steps: { type: 'integer', minimum: 1, maximum: 200, default: 40 },
+              request_timeout_ms: {
+                type: 'integer',
+                minimum: CONFIG_LIMITS.requestTimeoutMs.min,
+                maximum: CONFIG_LIMITS.requestTimeoutMs.max,
+              },
+              task_timeout_ms: {
+                type: 'integer',
+                minimum: CONFIG_LIMITS.taskTimeoutMs.min,
+                maximum: CONFIG_LIMITS.taskTimeoutMs.max,
+              },
+              max_output_tokens: {
+                type: 'integer',
+                minimum: CONFIG_LIMITS.maxOutputTokens.min,
+                maximum: CONFIG_LIMITS.maxOutputTokens.max,
+              },
             },
           },
         },
@@ -205,6 +242,18 @@ export const MCP_TOOLS = [
           type: 'boolean',
           default: false,
           description: 'When true, requests strict JSON output (response_format: { type: "json_object" }).',
+        },
+        request_timeout_ms: {
+          type: 'integer',
+          minimum: CONFIG_LIMITS.requestTimeoutMs.min,
+          maximum: CONFIG_LIMITS.requestTimeoutMs.max,
+          description: 'Optional single-request timeout override in ms.',
+        },
+        max_output_tokens: {
+          type: 'integer',
+          minimum: CONFIG_LIMITS.maxOutputTokens.min,
+          maximum: CONFIG_LIMITS.maxOutputTokens.max,
+          description: 'Optional max_tokens override (0 omits max_tokens to use gateway default).',
         },
       },
     },
@@ -314,10 +363,42 @@ export const MCP_TOOLS = [
           maximum: 200,
           description: 'Hard upper limit for max_steps and default_max_steps (default 100, up to 200).',
         },
-        max_batch_concurrency: { type: 'integer', minimum: 1, maximum: 5 },
+        max_batch_concurrency: { type: 'integer', minimum: CONFIG_LIMITS.maxBatchConcurrency.min, maximum: CONFIG_LIMITS.maxBatchConcurrency.max },
         allow_shell_commands: { type: 'boolean' },
-        request_timeout_ms: { type: 'integer', minimum: 5000, maximum: 900000 },
-        task_timeout_ms: { type: 'integer', minimum: 10000, maximum: 3600000 },
+        adaptive_timeout: {
+          type: 'boolean',
+          description: 'When true, automatically scales request_timeout_ms and task_timeout_ms by reasoning effort multiplier.',
+        },
+        request_timeout_ms: { type: 'integer', minimum: CONFIG_LIMITS.requestTimeoutMs.min, maximum: CONFIG_LIMITS.requestTimeoutMs.max },
+        task_timeout_ms: { type: 'integer', minimum: CONFIG_LIMITS.taskTimeoutMs.min, maximum: CONFIG_LIMITS.taskTimeoutMs.max },
+        command_timeout_ms: { type: 'integer', minimum: CONFIG_LIMITS.commandTimeoutMs.min, maximum: CONFIG_LIMITS.commandTimeoutMs.max },
+        models_timeout_ms: { type: 'integer', minimum: CONFIG_LIMITS.modelsTimeoutMs.min, maximum: CONFIG_LIMITS.modelsTimeoutMs.max },
+        probe_timeout_ms: { type: 'integer', minimum: CONFIG_LIMITS.probeTimeoutMs.min, maximum: CONFIG_LIMITS.probeTimeoutMs.max },
+        grep_timeout_ms: { type: 'integer', minimum: CONFIG_LIMITS.grepTimeoutMs.min, maximum: CONFIG_LIMITS.grepTimeoutMs.max },
+        progress_heartbeat_ms: {
+          type: 'integer',
+          minimum: CONFIG_LIMITS.progressHeartbeatMs.min,
+          maximum: CONFIG_LIMITS.progressHeartbeatMs.max,
+          description: 'MCP notifications/progress heartbeat interval in ms when _meta.progressToken is supplied (0 disables periodic heartbeat).',
+        },
+        max_output_tokens: {
+          type: 'integer',
+          minimum: CONFIG_LIMITS.maxOutputTokens.min,
+          maximum: CONFIG_LIMITS.maxOutputTokens.max,
+          description: 'Default max_tokens for LLM completions (0 = omit / use gateway default).',
+        },
+        max_tool_output_chars: { type: 'integer', minimum: CONFIG_LIMITS.maxToolOutputChars.min, maximum: CONFIG_LIMITS.maxToolOutputChars.max },
+        max_returned_diff_chars: { type: 'integer', minimum: CONFIG_LIMITS.maxReturnedDiffChars.min, maximum: CONFIG_LIMITS.maxReturnedDiffChars.max },
+        max_ask_files_total_bytes: { type: 'integer', minimum: CONFIG_LIMITS.maxAskFilesTotalBytes.min, maximum: CONFIG_LIMITS.maxAskFilesTotalBytes.max },
+        max_read_lines: { type: 'integer', minimum: CONFIG_LIMITS.maxReadLines.min, maximum: CONFIG_LIMITS.maxReadLines.max },
+        max_read_bytes: { type: 'integer', minimum: CONFIG_LIMITS.maxReadBytes.min, maximum: CONFIG_LIMITS.maxReadBytes.max },
+        max_grep_matches: { type: 'integer', minimum: CONFIG_LIMITS.maxGrepMatches.min, maximum: CONFIG_LIMITS.maxGrepMatches.max },
+        max_list_entries: { type: 'integer', minimum: CONFIG_LIMITS.maxListEntries.min, maximum: CONFIG_LIMITS.maxListEntries.max },
+        max_verify_output_tail_chars: { type: 'integer', minimum: CONFIG_LIMITS.maxVerifyOutputTailChars.min, maximum: CONFIG_LIMITS.maxVerifyOutputTailChars.max },
+        max_summary_chars: { type: 'integer', minimum: CONFIG_LIMITS.maxSummaryChars.min, maximum: CONFIG_LIMITS.maxSummaryChars.max },
+        max_consecutive_verify_failures: { type: 'integer', minimum: CONFIG_LIMITS.maxConsecutiveVerifyFailures.min, maximum: CONFIG_LIMITS.maxConsecutiveVerifyFailures.max },
+        max_repeated_tool_calls: { type: 'integer', minimum: CONFIG_LIMITS.maxRepeatedToolCalls.min, maximum: CONFIG_LIMITS.maxRepeatedToolCalls.max },
+        log_level: { type: 'string', enum: VALID_LOG_LEVELS },
       },
     },
   },
@@ -420,6 +501,17 @@ async function handleLocalModelAsk(args, config, configPath) {
     : args.prompt.trim();
   messages.push({ role: 'user', content: userContent });
 
+  const effectiveTimeouts = resolveEffectiveTimeouts(config, {
+    reasoningEffort: effectiveReasoning,
+    requestTimeoutMs: args.request_timeout_ms,
+  });
+  const rawMaxOut = (args.max_output_tokens !== undefined && args.max_output_tokens !== null && args.max_output_tokens !== '' && typeof args.max_output_tokens !== 'boolean')
+    ? args.max_output_tokens
+    : config.maxOutputTokens;
+  const effectiveMaxOutputTokens = Number.isFinite(Number(rawMaxOut)) && Number(rawMaxOut) > 0
+    ? Math.min(CONFIG_LIMITS.maxOutputTokens.max, Math.round(Number(rawMaxOut)))
+    : 0;
+
   const resp = await chatCompletion({
     baseUrl: effectiveBaseUrl,
     apiKey: effectiveApiKey,
@@ -429,7 +521,8 @@ async function handleLocalModelAsk(args, config, configPath) {
     reasoningEffort: effectiveReasoning,
     reasoningParamStyle: config.reasoningParamStyle,
     responseFormat: args.response_format_json ? { type: 'json_object' } : undefined,
-    timeoutMs: config.requestTimeoutMs,
+    ...(effectiveMaxOutputTokens > 0 ? { maxTokens: effectiveMaxOutputTokens } : {}),
+    timeoutMs: effectiveTimeouts.requestTimeoutMs,
   });
 
   const durationMs = Date.now() - startedAt;
@@ -466,7 +559,7 @@ async function handleListLocalModels(args, config) {
   const { baseUrl, models } = await listModels({
     baseUrl: targetUrl,
     apiKey: targetKey,
-    timeoutMs: Math.min(config.requestTimeoutMs, 20000),
+    timeoutMs: config.modelsTimeoutMs || DEFAULT_CONFIG.modelsTimeoutMs,
   });
 
   let filtered = models;
@@ -522,8 +615,27 @@ async function handleConfigureLocalWorker(args, config, configPath) {
     'max_steps_hard_limit',
     'max_batch_concurrency',
     'allow_shell_commands',
+    'adaptive_timeout',
     'request_timeout_ms',
     'task_timeout_ms',
+    'command_timeout_ms',
+    'models_timeout_ms',
+    'probe_timeout_ms',
+    'grep_timeout_ms',
+    'progress_heartbeat_ms',
+    'max_output_tokens',
+    'max_tool_output_chars',
+    'max_returned_diff_chars',
+    'max_ask_files_total_bytes',
+    'max_read_lines',
+    'max_read_bytes',
+    'max_grep_matches',
+    'max_list_entries',
+    'max_verify_output_tail_chars',
+    'max_summary_chars',
+    'max_consecutive_verify_failures',
+    'max_repeated_tool_calls',
+    'log_level',
   ];
   const hasMutation = mutatingKeys.some((k) => args[k] !== undefined);
   const action = args.action || (hasMutation ? 'update' : 'get');
@@ -548,7 +660,7 @@ async function handleConfigureLocalWorker(args, config, configPath) {
       model: targetModel,
       reasoningEffort: args.default_reasoning_effort || 'none',
       reasoningParamStyle: args.reasoning_param_style || config.reasoningParamStyle,
-      timeoutMs: Math.min(config.requestTimeoutMs, 25000),
+      timeoutMs: config.probeTimeoutMs || DEFAULT_CONFIG.probeTimeoutMs,
     });
     return { action: 'probe_model', probe };
   }
@@ -594,8 +706,27 @@ async function handleConfigureLocalWorker(args, config, configPath) {
     if (args.max_steps_hard_limit !== undefined) patch.maxStepsHardLimit = args.max_steps_hard_limit;
     if (args.max_batch_concurrency !== undefined) patch.maxBatchConcurrency = args.max_batch_concurrency;
     if (args.allow_shell_commands !== undefined) patch.allowShellCommands = args.allow_shell_commands;
+    if (args.adaptive_timeout !== undefined) patch.adaptiveTimeout = args.adaptive_timeout;
     if (args.request_timeout_ms !== undefined) patch.requestTimeoutMs = args.request_timeout_ms;
     if (args.task_timeout_ms !== undefined) patch.taskTimeoutMs = args.task_timeout_ms;
+    if (args.command_timeout_ms !== undefined) patch.commandTimeoutMs = args.command_timeout_ms;
+    if (args.models_timeout_ms !== undefined) patch.modelsTimeoutMs = args.models_timeout_ms;
+    if (args.probe_timeout_ms !== undefined) patch.probeTimeoutMs = args.probe_timeout_ms;
+    if (args.grep_timeout_ms !== undefined) patch.grepTimeoutMs = args.grep_timeout_ms;
+    if (args.progress_heartbeat_ms !== undefined) patch.progressHeartbeatMs = args.progress_heartbeat_ms;
+    if (args.max_output_tokens !== undefined) patch.maxOutputTokens = args.max_output_tokens;
+    if (args.max_tool_output_chars !== undefined) patch.maxToolOutputChars = args.max_tool_output_chars;
+    if (args.max_returned_diff_chars !== undefined) patch.maxReturnedDiffChars = args.max_returned_diff_chars;
+    if (args.max_ask_files_total_bytes !== undefined) patch.maxAskFilesTotalBytes = args.max_ask_files_total_bytes;
+    if (args.max_read_lines !== undefined) patch.maxReadLines = args.max_read_lines;
+    if (args.max_read_bytes !== undefined) patch.maxReadBytes = args.max_read_bytes;
+    if (args.max_grep_matches !== undefined) patch.maxGrepMatches = args.max_grep_matches;
+    if (args.max_list_entries !== undefined) patch.maxListEntries = args.max_list_entries;
+    if (args.max_verify_output_tail_chars !== undefined) patch.maxVerifyOutputTailChars = args.max_verify_output_tail_chars;
+    if (args.max_summary_chars !== undefined) patch.maxSummaryChars = args.max_summary_chars;
+    if (args.max_consecutive_verify_failures !== undefined) patch.maxConsecutiveVerifyFailures = args.max_consecutive_verify_failures;
+    if (args.max_repeated_tool_calls !== undefined) patch.maxRepeatedToolCalls = args.max_repeated_tool_calls;
+    if (args.log_level !== undefined) patch.logLevel = args.log_level;
 
     updated = updateConfig(patch, configPath);
     if (args.base_url !== undefined || args.reasoning_param_style !== undefined) {
@@ -616,7 +747,7 @@ async function handleConfigureLocalWorker(args, config, configPath) {
       const discovered = await listModels({
         baseUrl: updated.baseUrl,
         apiKey: updated.apiKey,
-        timeoutMs: 12000,
+        timeoutMs: updated.modelsTimeoutMs || DEFAULT_CONFIG.modelsTimeoutMs,
       });
       const ids = discovered.models.map((m) => m.id);
       const modelMatched = ids.includes(updated.defaultModel);
@@ -660,6 +791,9 @@ export async function dispatchToolCall(name, args = {}, { configPath, onProgress
         apiKey: safeArgs.api_key,
         reasoningEffort: safeArgs.reasoning_effort,
         maxSteps: safeArgs.max_steps,
+        requestTimeoutMs: safeArgs.request_timeout_ms,
+        taskTimeoutMs: safeArgs.task_timeout_ms,
+        maxOutputTokens: safeArgs.max_output_tokens,
         role: 'coding',
         config,
         configPath,
@@ -801,14 +935,18 @@ export async function handleJsonRpcMessage(msg, { configPath, sendNotification }
       let heartbeatTimer = null;
       try {
         if (onProgress) {
-          heartbeatTimer = setInterval(() => {
-            emitProgress({
-              progress: lastProgress.progress,
-              total: lastProgress.total,
-              message: `Still working: ${lastProgress.message}`,
-            });
-          }, 25000);
-          heartbeatTimer.unref?.();
+          const heartbeatCfg = loadConfig(configPath);
+          const heartbeatMs = heartbeatCfg.progressHeartbeatMs;
+          if (heartbeatMs > 0) {
+            heartbeatTimer = setInterval(() => {
+              emitProgress({
+                progress: lastProgress.progress,
+                total: lastProgress.total,
+                message: `Still working: ${lastProgress.message}`,
+              });
+            }, heartbeatMs);
+            heartbeatTimer.unref?.();
+          }
         }
         const resultObj = await dispatchToolCall(toolName, params.arguments || {}, { configPath, onProgress });
         return {

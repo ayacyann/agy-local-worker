@@ -3,9 +3,12 @@ import { realpathSync } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
+  CONFIG_LIMITS,
   getConfigPath,
+  getDefaultTuningConfig,
   loadConfig,
   readTaskHistory,
+  REASONING_TIMEOUT_MULTIPLIERS,
   removeEndpoint,
   sanitizeConfigForDisplay,
   updateConfig,
@@ -18,7 +21,16 @@ import {
 } from '../../server/llm_client.mjs';
 import { createPanelHtml } from './ui.mjs';
 
-export const UI_VERSION = '1.1.0';
+export const UI_VERSION = '1.2.0';
+
+function resolveOptionalTimeout(raw, fallback, { min, max }) {
+  if (raw === undefined || raw === null || raw === '' || typeof raw === 'boolean') {
+    return fallback;
+  }
+  const n = Number(raw);
+  if (!Number.isFinite(n)) return fallback;
+  return Math.max(min, Math.min(max, Math.round(n)));
+}
 
 export function createPanelController({ configPath } = {}) {
   return {
@@ -27,6 +39,9 @@ export function createPanelController({ configPath } = {}) {
       return {
         config_path: getConfigPath(configPath),
         config: sanitizeConfigForDisplay(cfg),
+        defaults: getDefaultTuningConfig(),
+        limits: CONFIG_LIMITS,
+        reasoning_multipliers: REASONING_TIMEOUT_MULTIPLIERS,
         history: readTaskHistory(30, configPath),
       };
     },
@@ -39,7 +54,8 @@ export function createPanelController({ configPath } = {}) {
       const apiKey = typeof data.apiKey === 'string' && data.apiKey !== ''
         ? data.apiKey
         : cfg.apiKey;
-      const res = await listModels({ baseUrl, apiKey, timeoutMs: 15000 });
+      const timeoutMs = resolveOptionalTimeout(data.timeoutMs, cfg.modelsTimeoutMs, CONFIG_LIMITS.modelsTimeoutMs);
+      const res = await listModels({ baseUrl, apiKey, timeoutMs });
       return {
         baseUrl: res.baseUrl,
         models: res.models,
@@ -113,13 +129,14 @@ export function createPanelController({ configPath } = {}) {
       const model = (typeof data.model === 'string' && data.model.trim())
         ? data.model.trim()
         : cfg.defaultModel;
+      const probeTimeoutMs = resolveOptionalTimeout(data.timeoutMs, cfg.probeTimeoutMs, CONFIG_LIMITS.probeTimeoutMs);
       const probe = await probeModel({
         baseUrl,
         apiKey,
         model,
         reasoningEffort: 'none',
         reasoningParamStyle: cfg.reasoningParamStyle,
-        timeoutMs: 25000,
+        timeoutMs: probeTimeoutMs,
       });
       return { ok: true, probe };
     },

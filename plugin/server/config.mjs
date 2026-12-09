@@ -5,6 +5,39 @@ import path from 'node:path';
 export const VALID_REASONING_EFFORTS = ['none', 'low', 'medium', 'high', 'max', 'xhigh', 'ultra'];
 export const VALID_REASONING_STYLES = ['auto', 'openai', 'nested', 'none'];
 export const VALID_ROLES = ['coding', 'batch', 'ask'];
+export const VALID_LOG_LEVELS = ['debug', 'info', 'warn', 'error'];
+export const REASONING_TIMEOUT_MULTIPLIERS = Object.freeze({ none: 1, low: 1, medium: 1.5, high: 2, max: 3, xhigh: 4, ultra: 5 });
+export const CONFIG_LIMITS = Object.freeze({
+  requestTimeoutMs: { min: 5000, max: 1800000 },
+  taskTimeoutMs: { min: 10000, max: 7200000 },
+  commandTimeoutMs: { min: 5000, max: 1800000 },
+  modelsTimeoutMs: { min: 3000, max: 120000 },
+  probeTimeoutMs: { min: 3000, max: 300000 },
+  grepTimeoutMs: { min: 2000, max: 120000 },
+  progressHeartbeatMs: { min: 0, max: 120000 },
+  defaultMaxSteps: { min: 1, max: 200 },
+  maxStepsHardLimit: { min: 1, max: 200 },
+  maxOutputTokens: { min: 0, max: 262144 },
+  maxToolOutputChars: { min: 1000, max: 500000 },
+  maxReturnedDiffChars: { min: 1000, max: 500000 },
+  maxAskFilesTotalBytes: { min: 4096, max: 16 * 1024 * 1024 },
+  maxReadLines: { min: 50, max: 5000 },
+  maxReadBytes: { min: 4096, max: 512 * 1024 },
+  maxGrepMatches: { min: 10, max: 1000 },
+  maxListEntries: { min: 50, max: 3000 },
+  maxVerifyOutputTailChars: { min: 500, max: 50000 },
+  maxSummaryChars: { min: 300, max: 20000 },
+  maxBatchConcurrency: { min: 1, max: 5 },
+  maxConsecutiveVerifyFailures: { min: 1, max: 10 },
+  maxRepeatedToolCalls: { min: 2, max: 20 },
+});
+export const TUNING_CONFIG_KEYS = Object.freeze([
+  'defaultReasoningEffort', 'reasoningParamStyle', 'adaptiveTimeout', 'requestTimeoutMs', 'taskTimeoutMs',
+  'commandTimeoutMs', 'modelsTimeoutMs', 'probeTimeoutMs', 'grepTimeoutMs', 'progressHeartbeatMs', 'defaultMaxSteps',
+  'maxStepsHardLimit', 'maxOutputTokens', 'maxToolOutputChars', 'maxReturnedDiffChars', 'maxAskFilesTotalBytes',
+  'maxReadLines', 'maxReadBytes', 'maxGrepMatches', 'maxListEntries', 'maxVerifyOutputTailChars', 'maxSummaryChars',
+  'maxBatchConcurrency', 'maxConsecutiveVerifyFailures', 'maxRepeatedToolCalls', 'allowShellCommands', 'logLevel',
+]);
 
 export const DEFAULT_CONFIG = Object.freeze({
   baseUrl: 'http://127.0.0.1:3425/v1',
@@ -30,13 +63,27 @@ export const DEFAULT_CONFIG = Object.freeze({
   reasoningParamStyle: 'auto',
   requestTimeoutMs: 180000,
   taskTimeoutMs: 600000,
+  commandTimeoutMs: 60000,
+  modelsTimeoutMs: 15000,
+  probeTimeoutMs: 25000,
+  grepTimeoutMs: 15000,
+  progressHeartbeatMs: 25000,
+  adaptiveTimeout: false,
   defaultMaxSteps: 40,
   maxStepsHardLimit: 100,
+  maxOutputTokens: 0,
   maxToolOutputChars: 12000,
   maxReturnedDiffChars: 12000,
   maxAskFilesTotalBytes: 409600,
+  maxReadLines: 400,
+  maxReadBytes: 24576,
+  maxGrepMatches: 80,
+  maxListEntries: 300,
+  maxVerifyOutputTailChars: 2000,
+  maxSummaryChars: 1200,
   maxBatchConcurrency: 2,
   maxConsecutiveVerifyFailures: 2,
+  maxRepeatedToolCalls: 3,
   allowShellCommands: true,
   blockedCommandPatterns: [
     'rm\\s+-rf\\s+[/~\\\\]',
@@ -180,9 +227,30 @@ function formatEndpointLabel(baseUrl) {
 }
 
 function clampPositiveInt(value, fallback, min, max) {
+  if (value === undefined || value === null || value === '' || typeof value === 'boolean') {
+    return fallback;
+  }
   const n = Number(value);
   if (!Number.isFinite(n)) return fallback;
   return Math.max(min, Math.min(max, Math.round(n)));
+}
+
+export function getDefaultTuningConfig() {
+  return Object.fromEntries(TUNING_CONFIG_KEYS.map((key) => [key, DEFAULT_CONFIG[key]]));
+}
+
+export function resolveEffectiveTimeouts(config, { reasoningEffort, requestTimeoutMs, taskTimeoutMs } = {}) {
+  const isExplicitNum = (v) => v !== undefined && v !== null && v !== '' && typeof v !== 'boolean' && Number.isFinite(Number(v));
+  const hasExplicitReq = isExplicitNum(requestTimeoutMs);
+  const hasExplicitTask = isExplicitNum(taskTimeoutMs);
+  const baseReq = clampPositiveInt(hasExplicitReq ? requestTimeoutMs : config?.requestTimeoutMs, DEFAULT_CONFIG.requestTimeoutMs, CONFIG_LIMITS.requestTimeoutMs.min, CONFIG_LIMITS.requestTimeoutMs.max);
+  const baseTask = clampPositiveInt(hasExplicitTask ? taskTimeoutMs : config?.taskTimeoutMs, DEFAULT_CONFIG.taskTimeoutMs, CONFIG_LIMITS.taskTimeoutMs.min, CONFIG_LIMITS.taskTimeoutMs.max);
+  const effort = VALID_REASONING_EFFORTS.includes(reasoningEffort) ? reasoningEffort : (VALID_REASONING_EFFORTS.includes(config?.defaultReasoningEffort) ? config.defaultReasoningEffort : DEFAULT_CONFIG.defaultReasoningEffort);
+  const multiplier = config?.adaptiveTimeout ? (REASONING_TIMEOUT_MULTIPLIERS[effort] ?? 1) : 1;
+  const effectiveReq = hasExplicitReq ? baseReq : clampPositiveInt(baseReq * multiplier, baseReq, CONFIG_LIMITS.requestTimeoutMs.min, CONFIG_LIMITS.requestTimeoutMs.max);
+  let effectiveTask = hasExplicitTask ? baseTask : clampPositiveInt(baseTask * multiplier, baseTask, CONFIG_LIMITS.taskTimeoutMs.min, CONFIG_LIMITS.taskTimeoutMs.max);
+  if (!hasExplicitTask && effectiveTask < effectiveReq) effectiveTask = Math.min(CONFIG_LIMITS.taskTimeoutMs.max, effectiveReq);
+  return { requestTimeoutMs: effectiveReq, taskTimeoutMs: effectiveTask, baseRequestTimeoutMs: baseReq, baseTaskTimeoutMs: baseTask, reasoningEffort: effort, multiplier, adaptiveApplied: Boolean(config?.adaptiveTimeout) && multiplier > 1 && (!hasExplicitReq || !hasExplicitTask) };
 }
 
 export function mergeWithDefaults(raw = {}) {
@@ -222,8 +290,8 @@ export function mergeWithDefaults(raw = {}) {
     ? src.reasoningParamStyle
     : DEFAULT_CONFIG.reasoningParamStyle;
 
-  const maxStepsHardLimit = clampPositiveInt(src.maxStepsHardLimit, DEFAULT_CONFIG.maxStepsHardLimit, 1, 200);
-  const defaultMaxSteps = clampPositiveInt(src.defaultMaxSteps, DEFAULT_CONFIG.defaultMaxSteps, 1, maxStepsHardLimit);
+  const maxStepsHardLimit = clampPositiveInt(src.maxStepsHardLimit, DEFAULT_CONFIG.maxStepsHardLimit, CONFIG_LIMITS.maxStepsHardLimit.min, CONFIG_LIMITS.maxStepsHardLimit.max);
+  const defaultMaxSteps = clampPositiveInt(src.defaultMaxSteps, DEFAULT_CONFIG.defaultMaxSteps, CONFIG_LIMITS.defaultMaxSteps.min, maxStepsHardLimit);
 
   return {
     baseUrl,
@@ -235,21 +303,35 @@ export function mergeWithDefaults(raw = {}) {
     endpoints,
     defaultReasoningEffort,
     reasoningParamStyle,
-    requestTimeoutMs: clampPositiveInt(src.requestTimeoutMs, DEFAULT_CONFIG.requestTimeoutMs, 5000, 900000),
-    taskTimeoutMs: clampPositiveInt(src.taskTimeoutMs, DEFAULT_CONFIG.taskTimeoutMs, 10000, 3600000),
+    requestTimeoutMs: clampPositiveInt(src.requestTimeoutMs, DEFAULT_CONFIG.requestTimeoutMs, CONFIG_LIMITS.requestTimeoutMs.min, CONFIG_LIMITS.requestTimeoutMs.max),
+    taskTimeoutMs: clampPositiveInt(src.taskTimeoutMs, DEFAULT_CONFIG.taskTimeoutMs, CONFIG_LIMITS.taskTimeoutMs.min, CONFIG_LIMITS.taskTimeoutMs.max),
+    commandTimeoutMs: clampPositiveInt(src.commandTimeoutMs, DEFAULT_CONFIG.commandTimeoutMs, CONFIG_LIMITS.commandTimeoutMs.min, CONFIG_LIMITS.commandTimeoutMs.max),
+    modelsTimeoutMs: clampPositiveInt(src.modelsTimeoutMs, DEFAULT_CONFIG.modelsTimeoutMs, CONFIG_LIMITS.modelsTimeoutMs.min, CONFIG_LIMITS.modelsTimeoutMs.max),
+    probeTimeoutMs: clampPositiveInt(src.probeTimeoutMs, DEFAULT_CONFIG.probeTimeoutMs, CONFIG_LIMITS.probeTimeoutMs.min, CONFIG_LIMITS.probeTimeoutMs.max),
+    grepTimeoutMs: clampPositiveInt(src.grepTimeoutMs, DEFAULT_CONFIG.grepTimeoutMs, CONFIG_LIMITS.grepTimeoutMs.min, CONFIG_LIMITS.grepTimeoutMs.max),
+    progressHeartbeatMs: clampPositiveInt(src.progressHeartbeatMs, DEFAULT_CONFIG.progressHeartbeatMs, CONFIG_LIMITS.progressHeartbeatMs.min, CONFIG_LIMITS.progressHeartbeatMs.max),
+    adaptiveTimeout: typeof src.adaptiveTimeout === 'boolean' ? src.adaptiveTimeout : DEFAULT_CONFIG.adaptiveTimeout,
     defaultMaxSteps,
     maxStepsHardLimit,
-    maxToolOutputChars: clampPositiveInt(src.maxToolOutputChars, DEFAULT_CONFIG.maxToolOutputChars, 1000, 200000),
-    maxReturnedDiffChars: clampPositiveInt(src.maxReturnedDiffChars, DEFAULT_CONFIG.maxReturnedDiffChars, 1000, 200000),
-    maxAskFilesTotalBytes: clampPositiveInt(src.maxAskFilesTotalBytes, DEFAULT_CONFIG.maxAskFilesTotalBytes, 4096, 4 * 1024 * 1024),
-    maxBatchConcurrency: clampPositiveInt(src.maxBatchConcurrency, DEFAULT_CONFIG.maxBatchConcurrency, 1, 5),
-    maxConsecutiveVerifyFailures: clampPositiveInt(src.maxConsecutiveVerifyFailures, DEFAULT_CONFIG.maxConsecutiveVerifyFailures, 1, 10),
+    maxOutputTokens: clampPositiveInt(src.maxOutputTokens, DEFAULT_CONFIG.maxOutputTokens, CONFIG_LIMITS.maxOutputTokens.min, CONFIG_LIMITS.maxOutputTokens.max),
+    maxToolOutputChars: clampPositiveInt(src.maxToolOutputChars, DEFAULT_CONFIG.maxToolOutputChars, CONFIG_LIMITS.maxToolOutputChars.min, CONFIG_LIMITS.maxToolOutputChars.max),
+    maxReturnedDiffChars: clampPositiveInt(src.maxReturnedDiffChars, DEFAULT_CONFIG.maxReturnedDiffChars, CONFIG_LIMITS.maxReturnedDiffChars.min, CONFIG_LIMITS.maxReturnedDiffChars.max),
+    maxAskFilesTotalBytes: clampPositiveInt(src.maxAskFilesTotalBytes, DEFAULT_CONFIG.maxAskFilesTotalBytes, CONFIG_LIMITS.maxAskFilesTotalBytes.min, CONFIG_LIMITS.maxAskFilesTotalBytes.max),
+    maxReadLines: clampPositiveInt(src.maxReadLines, DEFAULT_CONFIG.maxReadLines, CONFIG_LIMITS.maxReadLines.min, CONFIG_LIMITS.maxReadLines.max),
+    maxReadBytes: clampPositiveInt(src.maxReadBytes, DEFAULT_CONFIG.maxReadBytes, CONFIG_LIMITS.maxReadBytes.min, CONFIG_LIMITS.maxReadBytes.max),
+    maxGrepMatches: clampPositiveInt(src.maxGrepMatches, DEFAULT_CONFIG.maxGrepMatches, CONFIG_LIMITS.maxGrepMatches.min, CONFIG_LIMITS.maxGrepMatches.max),
+    maxListEntries: clampPositiveInt(src.maxListEntries, DEFAULT_CONFIG.maxListEntries, CONFIG_LIMITS.maxListEntries.min, CONFIG_LIMITS.maxListEntries.max),
+    maxVerifyOutputTailChars: clampPositiveInt(src.maxVerifyOutputTailChars, DEFAULT_CONFIG.maxVerifyOutputTailChars, CONFIG_LIMITS.maxVerifyOutputTailChars.min, CONFIG_LIMITS.maxVerifyOutputTailChars.max),
+    maxSummaryChars: clampPositiveInt(src.maxSummaryChars, DEFAULT_CONFIG.maxSummaryChars, CONFIG_LIMITS.maxSummaryChars.min, CONFIG_LIMITS.maxSummaryChars.max),
+    maxBatchConcurrency: clampPositiveInt(src.maxBatchConcurrency, DEFAULT_CONFIG.maxBatchConcurrency, CONFIG_LIMITS.maxBatchConcurrency.min, CONFIG_LIMITS.maxBatchConcurrency.max),
+    maxConsecutiveVerifyFailures: clampPositiveInt(src.maxConsecutiveVerifyFailures, DEFAULT_CONFIG.maxConsecutiveVerifyFailures, CONFIG_LIMITS.maxConsecutiveVerifyFailures.min, CONFIG_LIMITS.maxConsecutiveVerifyFailures.max),
+    maxRepeatedToolCalls: clampPositiveInt(src.maxRepeatedToolCalls, DEFAULT_CONFIG.maxRepeatedToolCalls, CONFIG_LIMITS.maxRepeatedToolCalls.min, CONFIG_LIMITS.maxRepeatedToolCalls.max),
     allowShellCommands: typeof src.allowShellCommands === 'boolean' ? src.allowShellCommands : DEFAULT_CONFIG.allowShellCommands,
     blockedCommandPatterns:
       Array.isArray(src.blockedCommandPatterns)
         ? src.blockedCommandPatterns.filter((p) => typeof p === 'string' && p.length > 0)
         : [...DEFAULT_CONFIG.blockedCommandPatterns],
-    logLevel: ['debug', 'info', 'warn', 'error'].includes(src.logLevel) ? src.logLevel : DEFAULT_CONFIG.logLevel,
+    logLevel: VALID_LOG_LEVELS.includes(src.logLevel) ? src.logLevel : DEFAULT_CONFIG.logLevel,
   };
 }
 
@@ -420,13 +502,27 @@ export function updateConfig(patch = {}, customPath) {
     'reasoningParamStyle',
     'requestTimeoutMs',
     'taskTimeoutMs',
+    'commandTimeoutMs',
+    'modelsTimeoutMs',
+    'probeTimeoutMs',
+    'grepTimeoutMs',
+    'progressHeartbeatMs',
+    'adaptiveTimeout',
     'defaultMaxSteps',
     'maxStepsHardLimit',
+    'maxOutputTokens',
     'maxToolOutputChars',
     'maxReturnedDiffChars',
     'maxAskFilesTotalBytes',
+    'maxReadLines',
+    'maxReadBytes',
+    'maxGrepMatches',
+    'maxListEntries',
+    'maxVerifyOutputTailChars',
+    'maxSummaryChars',
     'maxBatchConcurrency',
     'maxConsecutiveVerifyFailures',
+    'maxRepeatedToolCalls',
     'allowShellCommands',
     'blockedCommandPatterns',
     'logLevel',
@@ -444,6 +540,12 @@ export function updateConfig(patch = {}, customPath) {
       Number(next.defaultMaxSteps) > Number(next.maxStepsHardLimit)
     ) {
       next.maxStepsHardLimit = Math.min(200, Math.round(Number(next.defaultMaxSteps)));
+    }
+  }
+
+  if (patch.requestTimeoutMs !== undefined && patch.taskTimeoutMs === undefined) {
+    if (Number.isFinite(Number(next.requestTimeoutMs)) && Number(next.requestTimeoutMs) > Number(next.taskTimeoutMs)) {
+      next.taskTimeoutMs = Math.min(CONFIG_LIMITS.taskTimeoutMs.max, Math.round(Number(next.requestTimeoutMs)));
     }
   }
 

@@ -4,11 +4,17 @@ import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
 import { after, before, describe, it } from 'node:test';
+import vm from 'node:vm';
 import {
+  CONFIG_LIMITS,
   DEFAULT_CONFIG,
+  REASONING_TIMEOUT_MULTIPLIERS,
   clearConfigCache,
+  getDefaultTuningConfig,
   loadConfig,
+  mergeWithDefaults,
   normalizeBaseUrl,
+  resolveEffectiveTimeouts,
   resolveModelForRole,
   updateConfig,
 } from '../plugin/server/config.mjs';
@@ -16,6 +22,7 @@ import { clearReasoningStyleCache, chatCompletion } from '../plugin/server/llm_c
 import { runCodingTask } from '../plugin/server/agent_loop.mjs';
 import { planBatchExecution, runBatchTasks } from '../plugin/server/batch_runner.mjs';
 import { dispatchToolCall } from '../plugin/server/index.mjs';
+import { buildWorkerToolDefinitions, createWorkerToolExecutor } from '../plugin/server/tools.mjs';
 import { createPanelController, startStandaloneServer } from '../plugin/sidecars/local_worker_ui/server.mjs';
 
 function createMockGateway(handler) {
@@ -484,5 +491,271 @@ describe('configurable URL/model selection, reasoning adaptation, batch conflict
     );
     assert.equal(clamped.config.maxStepsHardLimit, 200);
     assert.equal(clamped.config.defaultMaxSteps, 200);
+  });
+
+  it('supports adaptive timeout scaling, full tuning bounds, request->task auto-bump, and empty-value fallback', () => {
+    const fallbackMerged = mergeWithDefaults({
+      requestTimeoutMs: '',
+      taskTimeoutMs: null,
+      maxOutputTokens: 0,
+      progressHeartbeatMs: 0,
+      commandTimeoutMs: false,
+    });
+    assert.equal(fallbackMerged.requestTimeoutMs, DEFAULT_CONFIG.requestTimeoutMs);
+    assert.equal(fallbackMerged.taskTimeoutMs, DEFAULT_CONFIG.taskTimeoutMs);
+    assert.equal(fallbackMerged.maxOutputTokens, 0);
+    assert.equal(fallbackMerged.progressHeartbeatMs, 0);
+    assert.equal(fallbackMerged.commandTimeoutMs, DEFAULT_CONFIG.commandTimeoutMs);
+
+    const fixed = resolveEffectiveTimeouts(
+      { ...DEFAULT_CONFIG, adaptiveTimeout: false, requestTimeoutMs: 180000, taskTimeoutMs: 600000 },
+      { reasoningEffort: 'max' }
+    );
+    assert.equal(fixed.requestTimeoutMs, 180000);
+    assert.equal(fixed.taskTimeoutMs, 600000);
+    assert.equal(fixed.multiplier, 1);
+    assert.equal(fixed.adaptiveApplied, false);
+
+    const adaptiveMax = resolveEffectiveTimeouts(
+      { ...DEFAULT_CONFIG, adaptiveTimeout: true, requestTimeoutMs: 180000, taskTimeoutMs: 600000 },
+      { reasoningEffort: 'max' }
+    );
+    assert.equal(adaptiveMax.multiplier, REASONING_TIMEOUT_MULTIPLIERS.max);
+    assert.equal(adaptiveMax.requestTimeoutMs, 540000);
+    assert.equal(adaptiveMax.taskTimeoutMs, 1800000);
+    assert.equal(adaptiveMax.adaptiveApplied, true);
+
+    const adaptiveCapped = resolveEffectiveTimeouts(
+      { ...DEFAULT_CONFIG, adaptiveTimeout: true, requestTimeoutMs: 900000, taskTimeoutMs: 3600000 },
+      { reasoningEffort: 'ultra' }
+    );
+    assert.equal(adaptiveCapped.requestTimeoutMs, CONFIG_LIMITS.requestTimeoutMs.max);
+    assert.equal(adaptiveCapped.taskTimeoutMs, CONFIG_LIMITS.taskTimeoutMs.max);
+
+    const explicitOverride = resolveEffectiveTimeouts(
+      { ...DEFAULT_CONFIG, adaptiveTimeout: true, requestTimeoutMs: 180000, taskTimeoutMs: 600000 },
+      { reasoningEffort: 'ultra', requestTimeoutMs: 250000, taskTimeoutMs: 400000 }
+    );
+    assert.equal(explicitOverride.requestTimeoutMs, 250000);
+    assert.equal(explicitOverride.taskTimeoutMs, 400000);
+    assert.equal(explicitOverride.adaptiveApplied, false);
+
+    const bumpCfgPath = path.join(tmpDir, 'timeout-bump.json');
+    updateConfig({ requestTimeoutMs: 120000, taskTimeoutMs: 300000 }, bumpCfgPath);
+    const bumped = updateConfig({ requestTimeoutMs: 480000 }, bumpCfgPath);
+    assert.equal(bumped.requestTimeoutMs, 480000);
+    assert.equal(bumped.taskTimeoutMs, 480000);
+
+    const defaults = getDefaultTuningConfig();
+    assert.equal(defaults.commandTimeoutMs, 60000);
+    assert.equal(defaults.progressHeartbeatMs, 25000);
+    assert.equal(defaults.maxReadLines, 400);
+    assert.equal(defaults.maxReadBytes, 24576);
+    assert.equal(defaults.maxRepeatedToolCalls, 3);
+  });
+
+  it('applies custom read/grep/list/command limits in tools and maxOutputTokens/truncation/repeat caps in agent_loop & MCP', async () => {
+    const bigLines = Array.from({ length: 120 }, (_, i) => `match_token line_${i + 1}`).join('\n');
+    const bigFile = path.join(workspaceDir, 'big-read.txt');
+    fs.writeFileSync(bigFile, bigLines, 'utf8');
+
+    const customCfg = mergeWithDefaults({
+      commandTimeoutMs: 240000,
+      maxReadLines: 60,
+      maxReadBytes: 65536,
+      maxGrepMatches: 15,
+      maxListEntries: 50,
+    });
+
+    const defs = buildWorkerToolDefinitions(customCfg);
+    const readDef = defs.find((d) => d.function.name === 'read_file');
+    const cmdDef = defs.find((d) => d.function.name === 'run_command');
+    assert.ok(readDef.function.description.includes('60 lines'));
+    assert.ok(readDef.function.description.includes('64KB'));
+    assert.equal(cmdDef.function.parameters.properties.timeout_ms.maximum, 240000);
+
+    const exec = createWorkerToolExecutor({ workspaceDir, config: customCfg, allowCommands: true });
+    const readRes = await exec.execute('read_file', { path: 'big-read.txt' });
+    assert.equal(readRes.ok, true);
+    assert.ok(readRes.text.includes('lines 1-60 of 120'));
+
+    const grepRes = await exec.execute('grep_search', { query: 'match_token', path: 'big-read.txt' });
+    assert.equal(grepRes.ok, true);
+    assert.ok(grepRes.text.includes('Found 15 matches:'));
+    assert.ok(grepRes.text.includes('capped at 15 matches'));
+
+    // Verify maxOutputTokens, maxRepeatedToolCalls, and maxSummaryChars
+    const seenBodies = [];
+    let callIdx = 0;
+    const gw = await createMockGateway((req, res, body) => {
+      seenBodies.push(body);
+      callIdx++;
+      const hasTools = Array.isArray(body.tools) && body.tools.length > 0;
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      if (!hasTools && body.messages.some((m) => String(m.content || '').includes('ask_check'))) {
+        res.end(JSON.stringify({
+          model: body.model,
+          choices: [{ finish_reason: 'stop', message: { role: 'assistant', content: 'ASK_OK' } }],
+          usage: { prompt_tokens: 5, completion_tokens: 3, total_tokens: 8 },
+        }));
+        return;
+      }
+      if (!hasTools) {
+        res.end(JSON.stringify({
+          model: body.model,
+          choices: [{ finish_reason: 'stop', message: { role: 'assistant', content: 'S'.repeat(600) } }],
+          usage: { prompt_tokens: 5, completion_tokens: 5, total_tokens: 10 },
+        }));
+        return;
+      }
+      res.end(JSON.stringify({
+        model: body.model,
+        choices: [{
+          finish_reason: 'tool_calls',
+          message: {
+            role: 'assistant',
+            content: null,
+            tool_calls: [{
+              id: `dup_${callIdx}`,
+              type: 'function',
+              function: { name: 'read_file', arguments: JSON.stringify({ path: 'a.txt' }) },
+            }],
+          },
+        }],
+        usage: { prompt_tokens: 5, completion_tokens: 5, total_tokens: 10 },
+      }));
+    });
+
+    try {
+      const mcpCfgPath = path.join(tmpDir, 'full-tuning-mcp.json');
+      const configured = await dispatchToolCall(
+        'configure_local_worker',
+        {
+          base_url: gw.baseUrl,
+          default_model: 'mock/tuner',
+          adaptive_timeout: true,
+          command_timeout_ms: 150000,
+          models_timeout_ms: 30000,
+          probe_timeout_ms: 60000,
+          grep_timeout_ms: 25000,
+          progress_heartbeat_ms: 15000,
+          max_output_tokens: 8192,
+          max_tool_output_chars: 32000,
+          max_returned_diff_chars: 32000,
+          max_ask_files_total_bytes: 1048576,
+          max_read_lines: 800,
+          max_read_bytes: 65536,
+          max_grep_matches: 160,
+          max_list_entries: 600,
+          max_verify_output_tail_chars: 5000,
+          max_summary_chars: 350,
+          max_consecutive_verify_failures: 4,
+          max_repeated_tool_calls: 2,
+          log_level: 'warn',
+          verify_connectivity: false,
+        },
+        { configPath: mcpCfgPath }
+      );
+      assert.equal(configured.config.adaptiveTimeout, true);
+      assert.equal(configured.config.commandTimeoutMs, 150000);
+      assert.equal(configured.config.progressHeartbeatMs, 15000);
+      assert.equal(configured.config.maxOutputTokens, 8192);
+      assert.equal(configured.config.maxReadLines, 800);
+      assert.equal(configured.config.maxRepeatedToolCalls, 2);
+      assert.equal(configured.config.logLevel, 'warn');
+
+      const codingRes = await dispatchToolCall(
+        'delegate_coding_task',
+        { task: 'loop check', workspace_dir: workspaceDir, target_files: ['a.txt'] },
+        { configPath: mcpCfgPath }
+      );
+      assert.equal(codingRes.status, 'blocked');
+      assert.ok(codingRes.blockers.some((b) => b.includes('2 consecutive rounds')));
+      assert.equal(codingRes.summary.length, 350);
+      assert.equal(seenBodies[0].max_tokens, 8192);
+
+      const askRes = await dispatchToolCall(
+        'local_model_ask',
+        { prompt: 'ask_check', max_output_tokens: 4096 },
+        { configPath: mcpCfgPath }
+      );
+      assert.equal(askRes.answer, 'ASK_OK');
+      assert.equal(seenBodies.at(-1).max_tokens, 4096);
+
+      // Verify Sidecar panel exposes metadata, valid inline JS, and round-trips all tuning inputs
+      const controller = createPanelController({ configPath: mcpCfgPath });
+      const uiServer = await startStandaloneServer({ port: 0, controller });
+      try {
+        const uiPort = uiServer.address().port;
+        const html = await (await fetch(`http://127.0.0.1:${uiPort}/`)).text();
+        for (const id of [
+          'requestTimeoutSecInput',
+          'taskTimeoutSecInput',
+          'commandTimeoutSecInput',
+          'progressHeartbeatSecInput',
+          'probeTimeoutSecInput',
+          'modelsTimeoutSecInput',
+          'grepTimeoutSecInput',
+          'adaptiveTimeoutCheckbox',
+          'adaptivePreviewBox',
+          'maxOutputTokensInput',
+          'maxToolOutputCharsInput',
+          'maxReturnedDiffCharsInput',
+          'maxReadLinesInput',
+          'maxReadBytesKbInput',
+          'maxAskFilesTotalKbInput',
+          'maxVerifyOutputTailCharsInput',
+          'maxSummaryCharsInput',
+          'maxGrepMatchesInput',
+          'maxListEntriesInput',
+          'maxVerifyFailuresInput',
+          'maxRepeatedCallsInput',
+          'logLevelSelect',
+          'resetTuningBtn',
+          'presetChips',
+        ]) {
+          assert.ok(html.includes(`id="${id}"`), `Panel HTML missing control #${id}`);
+        }
+        const scriptMatches = [...html.matchAll(/<script>([\s\S]*?)<\/script>/g)];
+        assert.equal(scriptMatches.length, 1);
+        assert.doesNotThrow(() => new vm.Script(scriptMatches[0][1]), 'Inline panel script must have valid JS syntax');
+
+        const stateJson = await (await fetch(`http://127.0.0.1:${uiPort}/api/state`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: '{}',
+        })).json();
+        assert.equal(stateJson.defaults.requestTimeoutMs, 180000);
+        assert.equal(stateJson.limits.taskTimeoutMs.max, 7200000);
+        assert.equal(stateJson.reasoning_multipliers.max, 3);
+
+        const updJson = await (await fetch(`http://127.0.0.1:${uiPort}/api/config/update`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            adaptiveTimeout: false,
+            commandTimeoutMs: 180000,
+            progressHeartbeatMs: 0,
+            maxOutputTokens: 0,
+            maxToolOutputChars: 64000,
+            maxReadLines: 1200,
+            maxReadBytes: 131072,
+          }),
+        })).json();
+        assert.equal(updJson.ok, true);
+        assert.equal(updJson.config.adaptiveTimeout, false);
+        assert.equal(updJson.config.commandTimeoutMs, 180000);
+        assert.equal(updJson.config.progressHeartbeatMs, 0);
+        assert.equal(updJson.config.maxOutputTokens, 0);
+        assert.equal(updJson.config.maxToolOutputChars, 64000);
+        assert.equal(updJson.config.maxReadLines, 1200);
+        assert.equal(updJson.config.maxReadBytes, 131072);
+      } finally {
+        await new Promise((r) => uiServer.close(() => r()));
+      }
+    } finally {
+      await gw.close();
+      fs.rmSync(bigFile, { force: true });
+    }
   });
 });

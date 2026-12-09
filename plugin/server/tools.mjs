@@ -1,6 +1,7 @@
 import { execFileSync, spawn } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
+import { CONFIG_LIMITS, DEFAULT_CONFIG } from './config.mjs';
 import {
   assertCommandAllowed,
   resolveSafePath,
@@ -21,11 +22,34 @@ const IGNORED_DIRS = new Set([
   '.cache',
 ]);
 
-const MAX_READ_LINES = 400;
-const MAX_READ_BYTES = 24 * 1024;
-const MAX_GREP_MATCHES = 80;
-const MAX_LIST_ENTRIES = 300;
-const DEFAULT_CMD_TIMEOUT_MS = 60000;
+const DEFAULT_MAX_READ_LINES = DEFAULT_CONFIG.maxReadLines;
+const DEFAULT_MAX_READ_BYTES = DEFAULT_CONFIG.maxReadBytes;
+const DEFAULT_MAX_GREP_MATCHES = DEFAULT_CONFIG.maxGrepMatches;
+const DEFAULT_MAX_LIST_ENTRIES = DEFAULT_CONFIG.maxListEntries;
+const DEFAULT_GREP_TIMEOUT_MS = DEFAULT_CONFIG.grepTimeoutMs;
+const DEFAULT_CMD_TIMEOUT_MS = DEFAULT_CONFIG.commandTimeoutMs;
+
+function clampToolInt(value, fallback, { min, max }) {
+  if (value === undefined || value === null || value === '' || typeof value === 'boolean') {
+    return fallback;
+  }
+  const n = Number(value);
+  if (!Number.isFinite(n)) return fallback;
+  return Math.max(min, Math.min(max, Math.round(n)));
+}
+
+function resolveToolLimits(config = {}) {
+  const commandTimeoutMs = clampToolInt(config?.commandTimeoutMs, DEFAULT_CMD_TIMEOUT_MS, CONFIG_LIMITS.commandTimeoutMs);
+  return {
+    maxReadLines: clampToolInt(config?.maxReadLines, DEFAULT_MAX_READ_LINES, CONFIG_LIMITS.maxReadLines),
+    maxReadBytes: clampToolInt(config?.maxReadBytes, DEFAULT_MAX_READ_BYTES, CONFIG_LIMITS.maxReadBytes),
+    maxGrepMatches: clampToolInt(config?.maxGrepMatches, DEFAULT_MAX_GREP_MATCHES, CONFIG_LIMITS.maxGrepMatches),
+    maxListEntries: clampToolInt(config?.maxListEntries, DEFAULT_MAX_LIST_ENTRIES, CONFIG_LIMITS.maxListEntries),
+    grepTimeoutMs: clampToolInt(config?.grepTimeoutMs, DEFAULT_GREP_TIMEOUT_MS, CONFIG_LIMITS.grepTimeoutMs),
+    commandTimeoutMs,
+    maxCommandTimeoutMs: Math.min(CONFIG_LIMITS.commandTimeoutMs.max, Math.max(120000, commandTimeoutMs)),
+  };
+}
 
 let cachedHasRg = null;
 function hasRipgrep() {
@@ -39,101 +63,112 @@ function hasRipgrep() {
   return cachedHasRg;
 }
 
-export const WORKER_TOOL_DEFINITIONS = [
-  {
-    type: 'function',
-    function: {
-      name: 'read_file',
-      description: 'Read a text file inside workspace_dir with line numbers. Max 400 lines or 24KB per call.',
-      parameters: {
-        type: 'object',
-        properties: {
-          path: { type: 'string', description: 'Relative or workspace-contained file path.' },
-          start_line: { type: 'integer', minimum: 1, description: '1-based start line (default 1).' },
-          end_line: { type: 'integer', minimum: 1, description: '1-based end line inclusive (optional).' },
-        },
-        required: ['path'],
-      },
-    },
-  },
-  {
-    type: 'function',
-    function: {
-      name: 'edit_file',
-      description: 'Replace an exact unique string occurrence in an existing file inside workspace_dir.',
-      parameters: {
-        type: 'object',
-        properties: {
-          path: { type: 'string', description: 'File path inside workspace_dir.' },
-          target: { type: 'string', description: 'Exact existing text to replace. Must match exactly once.' },
-          replacement: { type: 'string', description: 'Replacement text.' },
-        },
-        required: ['path', 'target', 'replacement'],
-      },
-    },
-  },
-  {
-    type: 'function',
-    function: {
-      name: 'write_file',
-      description: 'Create a new file or overwrite an existing file inside workspace_dir. Auto-creates parent directories.',
-      parameters: {
-        type: 'object',
-        properties: {
-          path: { type: 'string', description: 'Target file path inside workspace_dir.' },
-          content: { type: 'string', description: 'Full file content.' },
-        },
-        required: ['path', 'content'],
-      },
-    },
-  },
-  {
-    type: 'function',
-    function: {
-      name: 'list_dir',
-      description: 'List directory tree inside workspace_dir, ignoring node_modules, .git, dist, build, .venv.',
-      parameters: {
-        type: 'object',
-        properties: {
-          path: { type: 'string', description: 'Relative directory path (default ".").' },
-          depth: { type: 'integer', minimum: 1, maximum: 5, description: 'Max recursion depth (default 2).' },
+export function buildWorkerToolDefinitions(config = {}) {
+  const limits = resolveToolLimits(config);
+  const maxReadKb = Math.round(limits.maxReadBytes / 1024);
+  return [
+    {
+      type: 'function',
+      function: {
+        name: 'read_file',
+        description: `Read a text file inside workspace_dir with line numbers. Max ${limits.maxReadLines} lines or ${maxReadKb}KB per call.`,
+        parameters: {
+          type: 'object',
+          properties: {
+            path: { type: 'string', description: 'Relative or workspace-contained file path.' },
+            start_line: { type: 'integer', minimum: 1, description: '1-based start line (default 1).' },
+            end_line: { type: 'integer', minimum: 1, description: '1-based end line inclusive (optional).' },
+          },
+          required: ['path'],
         },
       },
     },
-  },
-  {
-    type: 'function',
-    function: {
-      name: 'grep_search',
-      description: 'Search files in workspace_dir by keyword or regex. Returns up to 80 matches with relative path and line numbers.',
-      parameters: {
-        type: 'object',
-        properties: {
-          query: { type: 'string', description: 'Search text or regex pattern.' },
-          path: { type: 'string', description: 'Optional subdirectory or file to scope search (default ".").' },
-          is_regex: { type: 'boolean', description: 'Treat query as regex (default false).' },
-          case_sensitive: { type: 'boolean', description: 'Case-sensitive search (default false).' },
+    {
+      type: 'function',
+      function: {
+        name: 'edit_file',
+        description: 'Replace an exact unique string occurrence in an existing file inside workspace_dir.',
+        parameters: {
+          type: 'object',
+          properties: {
+            path: { type: 'string', description: 'File path inside workspace_dir.' },
+            target: { type: 'string', description: 'Exact existing text to replace. Must match exactly once.' },
+            replacement: { type: 'string', description: 'Replacement text.' },
+          },
+          required: ['path', 'target', 'replacement'],
         },
-        required: ['query'],
       },
     },
-  },
-  {
-    type: 'function',
-    function: {
-      name: 'run_command',
-      description: 'Execute a shell verification or inspection command inside workspace_dir (subject to guardrails).',
-      parameters: {
-        type: 'object',
-        properties: {
-          command: { type: 'string', description: 'Command string to run in workspace_dir.' },
-          timeout_ms: { type: 'integer', minimum: 1000, maximum: 120000, description: 'Timeout in ms (default 60000).' },
+    {
+      type: 'function',
+      function: {
+        name: 'write_file',
+        description: 'Create a new file or overwrite an existing file inside workspace_dir. Auto-creates parent directories.',
+        parameters: {
+          type: 'object',
+          properties: {
+            path: { type: 'string', description: 'Target file path inside workspace_dir.' },
+            content: { type: 'string', description: 'Full file content.' },
+          },
+          required: ['path', 'content'],
         },
-        required: ['command'],
       },
     },
-  },
-];
+    {
+      type: 'function',
+      function: {
+        name: 'list_dir',
+        description: `List directory tree inside workspace_dir (up to ${limits.maxListEntries} entries), ignoring node_modules, .git, dist, build, .venv.`,
+        parameters: {
+          type: 'object',
+          properties: {
+            path: { type: 'string', description: 'Relative directory path (default ".").' },
+            depth: { type: 'integer', minimum: 1, maximum: 5, description: 'Max recursion depth (default 2).' },
+          },
+        },
+      },
+    },
+    {
+      type: 'function',
+      function: {
+        name: 'grep_search',
+        description: `Search files in workspace_dir by keyword or regex. Returns up to ${limits.maxGrepMatches} matches with relative path and line numbers.`,
+        parameters: {
+          type: 'object',
+          properties: {
+            query: { type: 'string', description: 'Search text or regex pattern.' },
+            path: { type: 'string', description: 'Optional subdirectory or file to scope search (default ".").' },
+            is_regex: { type: 'boolean', description: 'Treat query as regex (default false).' },
+            case_sensitive: { type: 'boolean', description: 'Case-sensitive search (default false).' },
+          },
+          required: ['query'],
+        },
+      },
+    },
+    {
+      type: 'function',
+      function: {
+        name: 'run_command',
+        description: 'Execute a shell verification or inspection command inside workspace_dir (subject to guardrails).',
+        parameters: {
+          type: 'object',
+          properties: {
+            command: { type: 'string', description: 'Command string to run in workspace_dir.' },
+            timeout_ms: {
+              type: 'integer',
+              minimum: 1000,
+              maximum: limits.maxCommandTimeoutMs,
+              description: `Timeout in ms (default ${limits.commandTimeoutMs}, max ${limits.maxCommandTimeoutMs}).`,
+            },
+          },
+          required: ['command'],
+        },
+      },
+    },
+  ];
+}
+
+export const WORKER_TOOL_DEFINITIONS = buildWorkerToolDefinitions(DEFAULT_CONFIG);
 
 function isBinaryBuffer(buf) {
   const len = Math.min(buf.length, 4096);
@@ -245,7 +280,7 @@ function execShellCommand(command, { cwd, timeoutMs, maxOutputChars }) {
   });
 }
 
-function grepWithNode(rootAbs, workspaceRoot, query, { isRegex, caseSensitive }) {
+function grepWithNode(rootAbs, workspaceRoot, query, { isRegex, caseSensitive, maxMatches = DEFAULT_MAX_GREP_MATCHES }) {
   let matcher;
   if (isRegex) {
     matcher = new RegExp(query, caseSensitive ? '' : 'i');
@@ -261,7 +296,7 @@ function grepWithNode(rootAbs, workspaceRoot, query, { isRegex, caseSensitive })
   const matches = [];
   const stack = [rootAbs];
 
-  while (stack.length > 0 && matches.length < MAX_GREP_MATCHES) {
+  while (stack.length > 0 && matches.length < maxMatches) {
     const current = stack.pop();
     let stat;
     try {
@@ -302,7 +337,7 @@ function grepWithNode(rootAbs, workspaceRoot, query, { isRegex, caseSensitive })
     for (let i = 0; i < lines.length; i++) {
       if (matcher.test(lines[i])) {
         matches.push(`${rel}:${i + 1}: ${lines[i].slice(0, 300)}`);
-        if (matches.length >= MAX_GREP_MATCHES) break;
+        if (matches.length >= maxMatches) break;
       }
     }
   }
@@ -310,17 +345,19 @@ function grepWithNode(rootAbs, workspaceRoot, query, { isRegex, caseSensitive })
   return matches;
 }
 
-function grepWithRipgrep(targetAbs, workspaceRoot, query, { isRegex, caseSensitive }) {
+function grepWithRipgrep(targetAbs, workspaceRoot, query, { isRegex, caseSensitive, maxMatches = DEFAULT_MAX_GREP_MATCHES, timeoutMs = DEFAULT_GREP_TIMEOUT_MS }) {
+  const perFileCap = Math.max(50, maxMatches);
   const args = [
     '--no-heading',
     '--line-number',
     '--color', 'never',
-    '--max-count', '50',
+    '--max-count', String(perFileCap),
     '--glob', '!node_modules/**',
     '--glob', '!.git/**',
     '--glob', '!dist/**',
     '--glob', '!build/**',
     '--glob', '!.venv/**',
+    '--glob', '!__pycache__',
     '--glob', '!__pycache__/**',
     '--glob', '!coverage/**',
   ];
@@ -333,10 +370,10 @@ function grepWithRipgrep(targetAbs, workspaceRoot, query, { isRegex, caseSensiti
       cwd: workspaceRoot,
       encoding: 'utf8',
       windowsHide: true,
-      timeout: 15000,
+      timeout: timeoutMs,
       maxBuffer: 8 * 1024 * 1024,
     });
-    const lines = out.split(/\r?\n/).filter(Boolean).slice(0, MAX_GREP_MATCHES);
+    const lines = out.split(/\r?\n/).filter(Boolean).slice(0, maxMatches);
     return lines.map((line) => {
       // Normalize paths to workspace-relative forward slashes
       const normWs = workspaceRoot.replace(/\\/g, '/');
@@ -360,6 +397,8 @@ export function createWorkerToolExecutor({
   diffCollector,
   deadlineMs,
 }) {
+  const limits = resolveToolLimits(config);
+
   async function runReadFile(args) {
     const { absPath, relPath } = resolveSafePath(workspaceDir, args.path, { mustExist: true, allowRoot: false });
     const stat = fs.statSync(absPath);
@@ -374,8 +413,8 @@ export function createWorkerToolExecutor({
     const lines = buf.toString('utf8').replace(/\r\n/g, '\n').split('\n');
     const totalLines = lines.length;
     const startLine = Math.max(1, Number(args.start_line) || 1);
-    const requestedEnd = args.end_line ? Number(args.end_line) : startLine + MAX_READ_LINES - 1;
-    const endLine = Math.min(totalLines, Math.max(startLine, Math.min(requestedEnd, startLine + MAX_READ_LINES - 1)));
+    const requestedEnd = args.end_line ? Number(args.end_line) : startLine + limits.maxReadLines - 1;
+    const endLine = Math.min(totalLines, Math.max(startLine, Math.min(requestedEnd, startLine + limits.maxReadLines - 1)));
 
     const outLines = [];
     let byteCount = 0;
@@ -385,7 +424,7 @@ export function createWorkerToolExecutor({
     for (let ln = startLine; ln <= endLine; ln++) {
       const formatted = `${ln}| ${lines[ln - 1]}`;
       const len = Buffer.byteLength(formatted + '\n', 'utf8');
-      if (outLines.length > 0 && byteCount + len > MAX_READ_BYTES) {
+      if (outLines.length > 0 && byteCount + len > limits.maxReadBytes) {
         hitByteLimit = true;
         break;
       }
@@ -486,7 +525,7 @@ export function createWorkerToolExecutor({
     let truncated = false;
 
     function walk(dir, depth) {
-      if (lines.length >= MAX_LIST_ENTRIES) {
+      if (lines.length >= limits.maxListEntries) {
         truncated = true;
         return;
       }
@@ -501,7 +540,7 @@ export function createWorkerToolExecutor({
         return a.name.localeCompare(b.name);
       });
       for (const ent of entries) {
-        if (lines.length >= MAX_LIST_ENTRIES) {
+        if (lines.length >= limits.maxListEntries) {
           truncated = true;
           return;
         }
@@ -521,7 +560,7 @@ export function createWorkerToolExecutor({
     }
 
     walk(absPath, 1);
-    const summary = truncated ? `\n... [truncated at ${MAX_LIST_ENTRIES} entries]` : '';
+    const summary = truncated ? `\n... [truncated at ${limits.maxListEntries} entries]` : '';
     return {
       ok: true,
       text: lines.length > 0 ? `Directory "${relPath}" (depth=${maxDepth}):\n${lines.join('\n')}${summary}` : `Directory "${relPath}" is empty.`,
@@ -536,6 +575,8 @@ export function createWorkerToolExecutor({
     const opts = {
       isRegex: Boolean(args.is_regex),
       caseSensitive: Boolean(args.case_sensitive),
+      maxMatches: limits.maxGrepMatches,
+      timeoutMs: limits.grepTimeoutMs,
     };
 
     let matches;
@@ -552,14 +593,14 @@ export function createWorkerToolExecutor({
     if (matches.length === 0) {
       return { ok: true, text: `No matches found for "${args.query}".` };
     }
-    const capNote = matches.length >= MAX_GREP_MATCHES ? `\n... [capped at ${MAX_GREP_MATCHES} matches]` : '';
+    const capNote = matches.length >= limits.maxGrepMatches ? `\n... [capped at ${limits.maxGrepMatches} matches]` : '';
     return { ok: true, text: `Found ${matches.length} matches:\n${matches.join('\n')}${capNote}` };
   }
 
   async function runCommandTool(args) {
     const checked = assertCommandAllowed(args.command, config, { allowCommands });
     const { workspaceRoot } = resolveSafePath(workspaceDir, '.', { mustExist: true, allowRoot: true });
-    const requestedTimeout = Math.max(1000, Math.min(120000, Number(args.timeout_ms) || DEFAULT_CMD_TIMEOUT_MS));
+    const requestedTimeout = Math.max(1000, Math.min(limits.maxCommandTimeoutMs, Number(args.timeout_ms) || limits.commandTimeoutMs));
     const remainingMs = deadlineMs ? Math.max(1000, deadlineMs - Date.now()) : requestedTimeout;
     const effectiveTimeout = Math.min(requestedTimeout, remainingMs);
 

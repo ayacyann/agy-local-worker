@@ -1,14 +1,17 @@
 import crypto from 'node:crypto';
 import {
   appendTaskHistory,
+  CONFIG_LIMITS,
+  DEFAULT_CONFIG,
   logWorker,
   normalizeBaseUrl,
+  resolveEffectiveTimeouts,
   resolveModelForRole,
 } from './config.mjs';
 import { createDiffCollector } from './diff_collector.mjs';
 import { clampMaxSteps, resolveWorkspaceRoot } from './guardrails.mjs';
 import { chatCompletion } from './llm_client.mjs';
-import { createWorkerToolExecutor, WORKER_TOOL_DEFINITIONS } from './tools.mjs';
+import { buildWorkerToolDefinitions, createWorkerToolExecutor } from './tools.mjs';
 
 const SYSTEM_PROMPT = `You are a precision local coding worker delegated by an architect model.
 Follow these strict operating rules:
@@ -74,6 +77,9 @@ export async function runCodingTask({
   apiKey,
   reasoningEffort,
   maxSteps,
+  requestTimeoutMs,
+  taskTimeoutMs,
+  maxOutputTokens,
   role = 'coding',
   config,
   configPath,
@@ -94,7 +100,32 @@ export async function runCodingTask({
   const effectiveReasoning = reasoningEffort || config.defaultReasoningEffort;
   const effectiveMaxSteps = clampMaxSteps(maxSteps, config);
   const effectiveAllowCommands = Boolean(allowCommands) && Boolean(config.allowShellCommands);
-  const deadlineMs = startedAt + Math.max(10000, Number(config.taskTimeoutMs) || 600000);
+  const effectiveTimeouts = resolveEffectiveTimeouts(config, {
+    reasoningEffort: effectiveReasoning,
+    requestTimeoutMs,
+    taskTimeoutMs,
+  });
+  const effectiveMaxOutputTokens = (() => {
+    const raw = (maxOutputTokens !== undefined && maxOutputTokens !== null && maxOutputTokens !== '' && typeof maxOutputTokens !== 'boolean')
+      ? maxOutputTokens
+      : config.maxOutputTokens;
+    const n = Number(raw);
+    if (!Number.isFinite(n) || n <= 0) return 0;
+    return Math.min(CONFIG_LIMITS.maxOutputTokens.max, Math.round(n));
+  })();
+  const maxVerifyTailChars = Math.max(
+    CONFIG_LIMITS.maxVerifyOutputTailChars.min,
+    Math.min(CONFIG_LIMITS.maxVerifyOutputTailChars.max, Math.round(Number(config.maxVerifyOutputTailChars) || DEFAULT_CONFIG.maxVerifyOutputTailChars))
+  );
+  const maxSummaryChars = Math.max(
+    CONFIG_LIMITS.maxSummaryChars.min,
+    Math.min(CONFIG_LIMITS.maxSummaryChars.max, Math.round(Number(config.maxSummaryChars) || DEFAULT_CONFIG.maxSummaryChars))
+  );
+  const maxRepeatedCalls = Math.max(
+    CONFIG_LIMITS.maxRepeatedToolCalls.min,
+    Math.min(CONFIG_LIMITS.maxRepeatedToolCalls.max, Math.round(Number(config.maxRepeatedToolCalls) || DEFAULT_CONFIG.maxRepeatedToolCalls))
+  );
+  const deadlineMs = startedAt + effectiveTimeouts.taskTimeoutMs;
 
   const diffCollector = createDiffCollector(workspaceRoot, {
     maxReturnedDiffChars: config.maxReturnedDiffChars,
@@ -110,9 +141,10 @@ export async function runCodingTask({
     deadlineMs,
   });
 
+  const allToolDefs = buildWorkerToolDefinitions(config);
   const activeTools = effectiveAllowCommands
-    ? WORKER_TOOL_DEFINITIONS
-    : WORKER_TOOL_DEFINITIONS.filter((t) => t.function.name !== 'run_command');
+    ? allToolDefs
+    : allToolDefs.filter((t) => t.function.name !== 'run_command');
 
   const messages = [
     { role: 'system', content: SYSTEM_PROMPT },
@@ -158,6 +190,9 @@ export async function runCodingTask({
     baseUrl: effectiveBaseUrl,
     workspaceRoot,
     maxSteps: effectiveMaxSteps,
+    requestTimeoutMs: effectiveTimeouts.requestTimeoutMs,
+    taskTimeoutMs: effectiveTimeouts.taskTimeoutMs,
+    adaptiveMultiplier: effectiveTimeouts.multiplier,
   }, configPath);
 
   try {
@@ -165,7 +200,8 @@ export async function runCodingTask({
       const remainingMs = deadlineMs - Date.now();
       if (remainingMs <= 1000) {
         status = 'timeout';
-        blockers.push(`Task exceeded taskTimeoutMs (${config.taskTimeoutMs}ms).`);
+        const adaptiveNote = effectiveTimeouts.adaptiveApplied ? ` (adaptive x${effectiveTimeouts.multiplier})` : '';
+        blockers.push(`Task exceeded taskTimeoutMs (${effectiveTimeouts.taskTimeoutMs}ms${adaptiveNote}).`);
         break;
       }
 
@@ -181,7 +217,7 @@ export async function runCodingTask({
         }
       }
 
-      const callTimeoutMs = Math.min(config.requestTimeoutMs, remainingMs);
+      const callTimeoutMs = Math.min(effectiveTimeouts.requestTimeoutMs, remainingMs);
       let resp;
       try {
         resp = await chatCompletion({
@@ -194,6 +230,7 @@ export async function runCodingTask({
           toolChoice: 'auto',
           reasoningEffort: effectiveReasoning,
           reasoningParamStyle: config.reasoningParamStyle,
+          ...(effectiveMaxOutputTokens > 0 ? { maxTokens: effectiveMaxOutputTokens } : {}),
           timeoutMs: callTimeoutMs,
         });
       } catch (err) {
@@ -205,6 +242,10 @@ export async function runCodingTask({
           blockers.push(`LLM request failed: ${err.message}`);
         }
         break;
+      }
+
+      if (resp.finishReason === 'length') {
+        logWorker('warn', `Model response hit finish_reason="length" at step ${step}/${effectiveMaxSteps} for ${taskId} (maxOutputTokens=${effectiveMaxOutputTokens || 'gateway-default'})`, null, configPath);
       }
 
       metrics.steps_used = step;
@@ -232,7 +273,7 @@ export async function runCodingTask({
           if (vRes.commandResult) {
             verification.ran = true;
             verification.exit_code = vRes.commandResult.exit_code;
-            verification.output_tail = tailChars(vRes.commandResult.output, 2000);
+            verification.output_tail = tailChars(vRes.commandResult.output, maxVerifyTailChars);
             if (vRes.commandResult.exit_code === 0) {
               status = 'completed';
               break;
@@ -261,7 +302,7 @@ export async function runCodingTask({
         break;
       }
 
-      // Duplicate tool-call loop circuit breaker (3 consecutive identical rounds)
+      // Duplicate tool-call loop circuit breaker (N consecutive identical rounds)
       const sig = JSON.stringify(
         toolCalls.map((tc) => [tc?.function?.name || '', tc?.function?.arguments || ''])
       );
@@ -272,14 +313,15 @@ export async function runCodingTask({
         repeatedToolSigCount = 1;
       }
 
-      if (repeatedToolSigCount >= 3) {
+      if (repeatedToolSigCount >= maxRepeatedCalls) {
         status = 'blocked';
-        blockers.push('Circuit breaker triggered: model repeated identical tool call 3 consecutive rounds.');
+        blockers.push(`Circuit breaker triggered: model repeated identical tool call ${maxRepeatedCalls} consecutive rounds.`);
         messages.push({
           role: 'user',
-          content: 'You have repeated the exact same tool call 3 times in a row. Stop calling tools and provide a concise Chinese summary of what was completed and what blocked you.',
+          content: `You have repeated the exact same tool call ${maxRepeatedCalls} times in a row. Stop calling tools and provide a concise Chinese summary of what was completed and what blocked you.`,
         });
         try {
+          const wrapUpCapMs = Math.max(30000, Number(config.probeTimeoutMs) || DEFAULT_CONFIG.probeTimeoutMs);
           const finalResp = await chatCompletion({
             baseUrl: effectiveBaseUrl,
             apiKey: effectiveApiKey,
@@ -288,7 +330,7 @@ export async function runCodingTask({
             messages,
             reasoningEffort: 'none',
             reasoningParamStyle: config.reasoningParamStyle,
-            timeoutMs: Math.min(30000, Math.max(5000, deadlineMs - Date.now())),
+            timeoutMs: Math.min(wrapUpCapMs, Math.max(5000, deadlineMs - Date.now())),
           });
           metrics.prompt_tokens += finalResp.usage.prompt_tokens;
           metrics.completion_tokens += finalResp.usage.completion_tokens;
@@ -327,7 +369,7 @@ export async function runCodingTask({
           if (isVerifyCommandMatch(cr.command, verifyCmd)) {
             verification.ran = true;
             verification.exit_code = cr.exit_code;
-            verification.output_tail = tailChars(cr.output, 2000);
+            verification.output_tail = tailChars(cr.output, maxVerifyTailChars);
             if (cr.exit_code === 0) {
               consecutiveVerifyFailures = 0;
             } else {
@@ -375,7 +417,7 @@ export async function runCodingTask({
     status,
     model_used: modelUsed,
     endpoint_used: effectiveBaseUrl,
-    summary: trimSummary(summary),
+    summary: trimSummary(summary, maxSummaryChars),
     files_changed: diffReport.files_changed,
     diff: diffReport.diff,
     ...(diffReport.full_diff_path ? { full_diff_path: diffReport.full_diff_path } : {}),
